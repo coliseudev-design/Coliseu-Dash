@@ -244,6 +244,17 @@ router.post('/:tabela', async (req, res) => {
                         [10885, 10966, 11222].includes(Number(pkVal));
 
                     if (isDeletedOrphan || status === 'CANCELADO' || status === 'CANCELADA' || (!isFaturado && !isOrcamento) || !hasEffectiveDate) {
+                        logger.info('[Sync] Venda descartada/removida de dash_vendas', {
+                            tenantId,
+                            vendaId: pkVal,
+                            status,
+                            isDeletedOrphan,
+                            hasEffectiveDate,
+                            valor_total: row['valor_total'],
+                            data_venda: row['data_venda'],
+                            data_hora_proc: row['data_hora_proc'],
+                            data_fat: row['data_fat']
+                        });
                         // Deleta a venda e seus itens associados se não for válida ou for cancelada
                         await client.query(`SAVEPOINT delete_save`);
                         try {
@@ -310,10 +321,14 @@ router.post('/:tabela', async (req, res) => {
 
                     let custo = parseFloat(row['valor_custo']) || 0;
                     const especieUpper = String(row['especie'] || '').toUpperCase();
-                    const isDevolucao = parseInt(row['es']) === 2 || 
-                                        parseInt(row['processo']) === 2 || 
-                                        especieUpper.includes('DEVOLUCAO') || 
-                                        especieUpper.includes('GARANTIA');
+                    const parsedEs = parseInt(row['es'], 10);
+                    const parsedProcesso = parseInt(row['processo'], 10);
+                    // Somente inverte sinal quando for explicitamente devolução/entrada (es=2 ou processo=2),
+                    // ou fallback por espécie apenas quando o worker legado não envia processo=1.
+                    // Nunca negativar uma venda normal (processo=1, es!=2) apenas porque a forma de pagamento contém GARANTIA.
+                    const isDevolucao = parsedEs === 2 ||
+                                        parsedProcesso === 2 ||
+                                        (parsedProcesso !== 1 && (especieUpper.includes('DEVOLUCAO') || especieUpper.includes('GARANTIA')));
                     if (isDevolucao) {
                         realVal = -Math.abs(realVal);
                         custo = -Math.abs(custo);

@@ -114,7 +114,7 @@ function resolveVendaNaturezaJs(v, isEntrada, effectiveCfop) {
     const processo = parseInt(v.processo || 0, 10);
     const valTotal = parseFloat(v.valor_total || 0);
 
-    if (processo === 2 || valTotal < 0 || esp.includes('DEVOL') || esp.includes('GARANTIA') || esp.includes('TROCA')) {
+    if (processo === 2 || valTotal < 0 || (processo !== 1 && (esp.includes('DEVOL') || esp.includes('GARANTIA') || esp.includes('TROCA')))) {
         return 'Devolução / Garantia';
     }
     if (esp.includes('BONIF') || esp.includes('BRINDE')) {
@@ -229,9 +229,11 @@ function buildFiscalUnifiedCte({
                 END
             WHEN COALESCE(v.processo, 0) = 2
                  OR COALESCE(v.valor_total, 0) < 0
-                 OR COALESCE(v.especie, '') ILIKE '%DEVOL%'
-                 OR COALESCE(v.especie, '') ILIKE '%GARANTIA%'
-                 OR COALESCE(v.especie, '') ILIKE '%TROCA%'
+                 OR (COALESCE(v.processo, 0) != 1 AND (
+                     COALESCE(v.especie, '') ILIKE '%DEVOL%'
+                     OR COALESCE(v.especie, '') ILIKE '%GARANTIA%'
+                     OR COALESCE(v.especie, '') ILIKE '%TROCA%'
+                 ))
                 THEN 'Devolução / Garantia'
             WHEN COALESCE(v.especie, '') ILIKE '%BONIF%'
                  OR COALESCE(v.especie, '') ILIKE '%BRINDE%'

@@ -38,7 +38,7 @@ router.get('/lista', async (req, res, next) => {
                AND TRIM(v.status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
                AND v.status NOT ILIKE '%TRANSF%'
                AND (v.natureza_operacao IS NULL OR (v.natureza_operacao NOT ILIKE '%TRANSF%' AND v.natureza_operacao NOT ILIKE '%SIMPLES REMESSA%'))
-               AND (v.cfop IS NULL OR v.cfop NOT IN (${cfopUtil.TRANSFER_CFOPS.join(', ')}))`;
+               AND (v.cfop IS NULL OR v.cfop NOT IN (${cfopUtil.NON_COMMERCIAL_GERENCIAL_CFOPS.join(', ')}))`;
 
         let binds = [tenantId];
         let bIdx = 2;
@@ -204,7 +204,7 @@ router.get('/analytics-full', async (req, res, next) => {
                AND TRIM(v.status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
                AND v.status NOT ILIKE '%TRANSF%'
                AND (v.natureza_operacao IS NULL OR (v.natureza_operacao NOT ILIKE '%TRANSF%' AND v.natureza_operacao NOT ILIKE '%SIMPLES REMESSA%'))
-               AND (v.cfop IS NULL OR v.cfop NOT IN (${cfopUtil.TRANSFER_CFOPS.join(', ')}))`;
+               AND (v.cfop IS NULL OR v.cfop NOT IN (${cfopUtil.NON_COMMERCIAL_GERENCIAL_CFOPS.join(', ')}))`;
 
         const needsCidadeJoin = Boolean(cidade && cidade !== 'todas' && cidade !== 'all' && cidade !== 'TODOS');
 

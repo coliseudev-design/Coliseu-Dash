@@ -23,6 +23,12 @@ const TRANSFER_CFOPS = [
     2151, 2152, 2155, 2156
 ];
 
+// CFOPs não comerciais excluídos no Modo Gerencial (transferências + remessa p/ conserto interestadual 6915)
+const NON_COMMERCIAL_GERENCIAL_CFOPS = [
+    ...TRANSFER_CFOPS,
+    6915
+];
+
 // Status excluídos do faturamento
 const SALES_STATUS_EXCLUDE = [
     'CANCELADO', 'ABERTO', 'PENDENTE', 'ORÇAMENTO', 'ORCAMENTO', 'NULO', 'TESTE'
@@ -141,7 +147,7 @@ function getStatusFilterClause(tableAlias = 'v') {
       AND TRIM(${prefix}status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
       AND ${prefix}status NOT ILIKE '%TRANSF%'
       AND (${prefix}natureza_operacao IS NULL OR (${prefix}natureza_operacao NOT ILIKE '%TRANSF%' AND ${prefix}natureza_operacao NOT ILIKE '%SIMPLES REMESSA%'))
-      AND (${prefix}cfop IS NULL OR ${prefix}cfop NOT IN (${TRANSFER_CFOPS.join(', ')}))
+      AND (${prefix}cfop IS NULL OR ${prefix}cfop NOT IN (${NON_COMMERCIAL_GERENCIAL_CFOPS.join(', ')}))
       AND (${prefix}especie IS NULL OR ${prefix}especie NOT ILIKE '%SEM PAGAMENTO%' OR EXISTS (
         SELECT 1 FROM dash_vendas_itens vi WHERE vi.venda_id_firebird = ${tableRef}id_firebird AND vi.tenant_id = ${tableRef}tenant_id
       )) ${nfClause}`;
@@ -179,6 +185,7 @@ module.exports = {
     SALES_CFOPS,
     RETURN_CFOPS,
     TRANSFER_CFOPS,
+    NON_COMMERCIAL_GERENCIAL_CFOPS,
     SALES_STATUS_EXCLUDE,
     isOnlyNfSalesActive,
     getActiveCfopsKey,
