@@ -591,7 +591,6 @@ function buildFiscalUnifiedCte({
               )
               AND UPPER(TRIM(COALESCE(v.status, ''))) NOT IN ('CANCELADO', 'CANCELADA', 'ABERTO', 'PENDENTE', 'ORÇAMENTO', 'ORCAMENTO', 'NULO', 'TESTE')
               AND COALESCE(v.status, '') NOT ILIKE '%TRANSF%'
-              AND (v.especie IS NULL OR v.especie NOT ILIKE '%TRANSF%')
               AND (v.natureza_operacao IS NULL OR (v.natureza_operacao NOT ILIKE '%TRANSF%' AND v.natureza_operacao NOT ILIKE '%SIMPLES REMESSA%'))
               AND (v.cfop IS NULL OR v.cfop NOT IN (5151, 5152, 5155, 5156, 6151, 6152, 6155, 6156, 1151, 1152, 1155, 1156, 2151, 2152, 2155, 2156))
               AND (
@@ -605,15 +604,6 @@ function buildFiscalUnifiedCte({
                               SELECT 1 FROM dash_vendas_itens vi_sp
                               WHERE vi_sp.venda_id_firebird = v.id_firebird AND vi_sp.tenant_id = v.tenant_id
                           )
-                      )
-                      AND (
-                          (v.numero_nota IS NOT NULL AND v.numero_nota > 0)
-                          OR (v.chave_nfe IS NOT NULL AND TRIM(v.chave_nfe) <> '')
-                          OR EXISTS (
-                              SELECT 1 FROM dash_vendas_itens vi_ex
-                              WHERE vi_ex.venda_id_firebird = v.id_firebird AND vi_ex.tenant_id = v.tenant_id
-                          )
-                          OR v.data_venda >= (CURRENT_DATE - INTERVAL '30 days')
                       )
                   )
               )

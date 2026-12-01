@@ -140,20 +140,11 @@ function getStatusFilterClause(tableAlias = 'v') {
     return `AND COALESCE(${prefix}processo, 1) != 9
       AND TRIM(${prefix}status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
       AND ${prefix}status NOT ILIKE '%TRANSF%'
-      AND (${prefix}especie IS NULL OR ${prefix}especie NOT ILIKE '%TRANSF%')
       AND (${prefix}natureza_operacao IS NULL OR (${prefix}natureza_operacao NOT ILIKE '%TRANSF%' AND ${prefix}natureza_operacao NOT ILIKE '%SIMPLES REMESSA%'))
       AND (${prefix}cfop IS NULL OR ${prefix}cfop NOT IN (${TRANSFER_CFOPS.join(', ')}))
       AND (${prefix}especie IS NULL OR ${prefix}especie NOT ILIKE '%SEM PAGAMENTO%' OR EXISTS (
         SELECT 1 FROM dash_vendas_itens vi WHERE vi.venda_id_firebird = ${tableRef}id_firebird AND vi.tenant_id = ${tableRef}tenant_id
-      ))
-      AND (
-        (${prefix}numero_nota IS NOT NULL AND ${prefix}numero_nota > 0)
-        OR (${prefix}chave_nfe IS NOT NULL AND TRIM(${prefix}chave_nfe) <> '')
-        OR EXISTS (
-          SELECT 1 FROM dash_vendas_itens vi WHERE vi.venda_id_firebird = ${tableRef}id_firebird AND vi.tenant_id = ${tableRef}tenant_id
-        )
-        OR ${prefix}data_venda >= (CURRENT_DATE - INTERVAL '30 days')
-      ) ${nfClause}`;
+      )) ${nfClause}`;
 }
 
 /**

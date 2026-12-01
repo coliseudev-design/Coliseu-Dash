@@ -37,7 +37,6 @@ router.get('/lista', async (req, res, next) => {
             : `AND COALESCE(v.processo, 1) != 9
                AND TRIM(v.status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
                AND v.status NOT ILIKE '%TRANSF%'
-               AND (v.especie IS NULL OR v.especie NOT ILIKE '%TRANSF%')
                AND (v.natureza_operacao IS NULL OR (v.natureza_operacao NOT ILIKE '%TRANSF%' AND v.natureza_operacao NOT ILIKE '%SIMPLES REMESSA%'))
                AND (v.cfop IS NULL OR v.cfop NOT IN (${cfopUtil.TRANSFER_CFOPS.join(', ')}))`;
 
@@ -204,7 +203,6 @@ router.get('/analytics-full', async (req, res, next) => {
             : `AND COALESCE(v.processo, 1) != 9
                AND TRIM(v.status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
                AND v.status NOT ILIKE '%TRANSF%'
-               AND (v.especie IS NULL OR v.especie NOT ILIKE '%TRANSF%')
                AND (v.natureza_operacao IS NULL OR (v.natureza_operacao NOT ILIKE '%TRANSF%' AND v.natureza_operacao NOT ILIKE '%SIMPLES REMESSA%'))
                AND (v.cfop IS NULL OR v.cfop NOT IN (${cfopUtil.TRANSFER_CFOPS.join(', ')}))`;
 
