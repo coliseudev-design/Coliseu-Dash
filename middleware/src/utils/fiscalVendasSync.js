@@ -3,6 +3,9 @@
 const db = require('../db/postgres');
 const logger = require('../config/logger');
 
+let lastFiscalAnalyzeAt = 0;
+const FISCAL_ANALYZE_THROTTLE_MS = 30 * 60 * 1000; // no máximo 1x a cada 30 minutos
+
 const RETURN_CFOPS_SET = new Set([
     '1201', '1202', '1203', '1204', '1208', '1209',
     '2201', '2202', '2203', '2204', '2208', '2209',
@@ -447,6 +450,11 @@ async function syncFiscalCargasToVendas(tenantId, options = {}) {
         }
 
         await client.query('BEGIN');
+        // Serializa por tenant no PostgreSQL para impedir colisão de IDs negativos (nextItemId) entre lotes concorrentes
+        await client.query(
+            `SELECT pg_advisory_xact_lock(hashtext('fiscal_vendas_sync:' || $1))`,
+            [tenantId]
+        );
 
         let nextItemId = -1;
         if (chavesFilter) {
@@ -551,7 +559,11 @@ async function syncFiscalCargasToVendas(tenantId, options = {}) {
         }
 
         await client.query('COMMIT');
-        await client.query('ANALYZE dash_vendas; ANALYZE dash_vendas_itens;').catch(() => {});
+        const nowMs = Date.now();
+        if (nowMs - lastFiscalAnalyzeAt > FISCAL_ANALYZE_THROTTLE_MS) {
+            lastFiscalAnalyzeAt = nowMs;
+            client.query('ANALYZE dash_vendas; ANALYZE dash_vendas_itens;').catch(() => {});
+        }
 
         logger.info('[FiscalVendasSync] Sincronização fiscal concluída', {
             tenantId,

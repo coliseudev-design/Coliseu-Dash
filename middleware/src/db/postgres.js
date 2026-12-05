@@ -103,6 +103,38 @@ async function checkConnection() {
                 sincronizado_em TIMESTAMPTZ DEFAULT NOW(),
                 UNIQUE(tenant_id, id_firebird)
             );
+            CREATE TABLE IF NOT EXISTS dash_cargas (
+                id SERIAL PRIMARY KEY,
+                tenant_id UUID NOT NULL,
+                id_firebird INTEGER,
+                tipo_documento VARCHAR(10) DEFAULT 'NFE',
+                chave_acesso VARCHAR(44) NOT NULL,
+                numero VARCHAR(20),
+                serie VARCHAR(5),
+                data_emissao DATE,
+                remetente_documento VARCHAR(20),
+                remetente_nome VARCHAR(200),
+                remetente_municipio VARCHAR(100),
+                remetente_uf VARCHAR(2),
+                destinatario_documento VARCHAR(20),
+                destinatario_nome VARCHAR(200),
+                destinatario_municipio VARCHAR(100),
+                destinatario_uf VARCHAR(2),
+                valor_total NUMERIC(15,2) DEFAULT 0,
+                valor_produtos NUMERIC(15,2) DEFAULT 0,
+                peso_bruto NUMERIC(15,4) DEFAULT 0,
+                peso_liquido NUMERIC(15,4) DEFAULT 0,
+                volume_m3 NUMERIC(15,4) DEFAULT 0,
+                volumes INTEGER DEFAULT 1,
+                especie VARCHAR(60) DEFAULT 'VOLUMES',
+                produto_predominante VARCHAR(200),
+                status VARCHAR(30) DEFAULT 'PENDENTE',
+                cte_id INTEGER,
+                mdfe_id INTEGER,
+                dados_nfe JSONB,
+                sincronizado_em TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE(tenant_id, chave_acesso)
+            );
         `);
 
         await pool.query(`
@@ -110,9 +142,16 @@ async function checkConnection() {
             ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS depto_id INTEGER;
             ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS cfop INTEGER DEFAULT NULL;
             ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS numero_nota INTEGER DEFAULT NULL;
+            ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS chave_nfe VARCHAR(50) DEFAULT NULL;
             ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS es INTEGER DEFAULT NULL;
             ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS processo INTEGER DEFAULT NULL;
+            ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS natureza_id INTEGER DEFAULT NULL;
+            ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS natureza_operacao VARCHAR(255) DEFAULT NULL;
+            ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS data_fat TIMESTAMPTZ DEFAULT NULL;
             ALTER TABLE dash_vendas_itens ADD COLUMN IF NOT EXISTS depto_id INTEGER;
+            ALTER TABLE dash_vendas_itens ADD COLUMN IF NOT EXISTS cfop VARCHAR(20) DEFAULT NULL;
+            ALTER TABLE dash_vendas_itens ADD COLUMN IF NOT EXISTS numero_nota VARCHAR(50) DEFAULT NULL;
+            ALTER TABLE dash_vendas_itens ADD COLUMN IF NOT EXISTS chave_nfe VARCHAR(50) DEFAULT NULL;
             ALTER TABLE dash_produtos ADD COLUMN IF NOT EXISTS preco DECIMAL(15,2) DEFAULT 0;
             ALTER TABLE dash_produtos ADD COLUMN IF NOT EXISTS custo DECIMAL(15,2) DEFAULT 0;
             ALTER TABLE dash_produtos ADD COLUMN IF NOT EXISTS estoque DECIMAL(15,3) DEFAULT 0;

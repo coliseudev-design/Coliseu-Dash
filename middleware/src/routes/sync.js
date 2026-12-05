@@ -11,6 +11,108 @@ const { syncFiscalCargasToVendas } = require('../utils/fiscalVendasSync');
 const lastAnalyzeByTable = new Map();
 const ANALYZE_THROTTLE_MS = 10 * 60 * 1000;
 
+// Debounce + serialização por tenant para pós-processamentos pesados (evita storm de queries paralelas)
+const orphanCleanupTimers = new Map();
+const orphanCleanupRunning = new Set();
+const ORPHAN_CLEANUP_DEBOUNCE_MS = 90 * 1000;
+
+const fiscalSyncTimers = new Map();
+const fiscalSyncRunning = new Set();
+const pendingFiscalChavesByTenant = new Map();
+const FISCAL_SYNC_DEBOUNCE_MS = 30 * 1000;
+
+function scheduleOrphanCleanup(tenantId) {
+    if (!tenantId) return;
+    if (orphanCleanupTimers.has(tenantId)) {
+        clearTimeout(orphanCleanupTimers.get(tenantId));
+    }
+    const timer = setTimeout(async () => {
+        orphanCleanupTimers.delete(tenantId);
+        if (orphanCleanupRunning.has(tenantId)) return;
+        orphanCleanupRunning.add(tenantId);
+        try {
+            await db.query(`
+                WITH stats AS (
+                    SELECT
+                        COUNT(*) AS total,
+                        COUNT(*) FILTER (WHERE natureza_operacao IS NOT NULL AND TRIM(natureza_operacao) <> '') AS with_nat,
+                        COUNT(*) FILTER (WHERE sincronizado_em >= (NOW() - INTERVAL '30 minutes')) AS recent_synced
+                    FROM dash_vendas
+                    WHERE tenant_id = $1 AND COALESCE(processo, 1) != 9
+                ),
+                deleted_vendas AS (
+                    DELETE FROM dash_vendas v
+                    USING stats s
+                    WHERE v.tenant_id = $1
+                      AND COALESCE(v.processo, 1) != 9
+                      AND v.sincronizado_em < (NOW() - INTERVAL '6 hours')
+                      AND s.total > 50
+                      AND (
+                          (v.natureza_id IS NOT NULL AND v.natureza_operacao IS NULL AND (s.with_nat::numeric / NULLIF(s.total, 0)) >= 0.995)
+                          OR ((s.recent_synced::numeric / NULLIF(s.total, 0)) >= 0.95)
+                      )
+                    RETURNING v.id_firebird
+                )
+                DELETE FROM dash_vendas_itens vi
+                USING deleted_vendas dv
+                WHERE vi.tenant_id = $1 AND vi.venda_id_firebird = dv.id_firebird
+            `, [tenantId]);
+        } catch (err) {
+            logger.warn('[Sync] Aviso na limpeza debounced de órfãos de dash_vendas:', { error: err.message, tenantId });
+        } finally {
+            orphanCleanupRunning.delete(tenantId);
+        }
+    }, ORPHAN_CLEANUP_DEBOUNCE_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+    orphanCleanupTimers.set(tenantId, timer);
+}
+
+function scheduleFiscalCargasSync(tenantId, chavesAcesso) {
+    if (!tenantId) return;
+    let set = pendingFiscalChavesByTenant.get(tenantId);
+    if (!set) {
+        set = new Set();
+        pendingFiscalChavesByTenant.set(tenantId, set);
+    }
+    for (const c of chavesAcesso) {
+        if (c) set.add(c);
+    }
+
+    if (fiscalSyncTimers.has(tenantId)) {
+        clearTimeout(fiscalSyncTimers.get(tenantId));
+    }
+
+    const timer = setTimeout(async () => {
+        fiscalSyncTimers.delete(tenantId);
+        if (fiscalSyncRunning.has(tenantId)) {
+            // Re-agenda se já há uma execução em andamento para drenar novas chaves acumuladas
+            scheduleFiscalCargasSync(tenantId, []);
+            return;
+        }
+
+        const currentSet = pendingFiscalChavesByTenant.get(tenantId);
+        pendingFiscalChavesByTenant.delete(tenantId);
+        const chavesBatch = currentSet ? Array.from(currentSet) : [];
+        if (chavesBatch.length === 0) return;
+
+        fiscalSyncRunning.add(tenantId);
+        try {
+            await syncFiscalCargasToVendas(tenantId, { chavesAcesso: chavesBatch });
+            invalidateTenantSettingsCache(tenantId);
+            invalidateTenant(tenantId);
+        } catch (err) {
+            logger.warn('[Sync] Erro ao sincronizar espelho fiscal debounced de dash_cargas:', { error: err.message, tenantId, count: chavesBatch.length });
+        } finally {
+            fiscalSyncRunning.delete(tenantId);
+            if (pendingFiscalChavesByTenant.has(tenantId) && pendingFiscalChavesByTenant.get(tenantId).size > 0) {
+                scheduleFiscalCargasSync(tenantId, []);
+            }
+        }
+    }, FISCAL_SYNC_DEBOUNCE_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+    fiscalSyncTimers.set(tenantId, timer);
+}
+
 const TABELAS_MAP = {
     'dash_clientes': ['id_firebird', 'nome', 'documento', 'email', 'telefone', 'cidade', 'estado', 'classificacao', 'tipo', 'data_cadastro', 'ativo'],
 
@@ -118,10 +220,7 @@ router.post('/:tabela', async (req, res) => {
 
     const { id: tenantId } = req.tenant;
     if (tabela === 'dash_vendas' || tabela === 'dash_vendas_itens' || tabela === 'dash_financeiro' || tabela === 'dash_cargas') {
-        logger.info(`[SyncDebug] Recebido sync para tabela ${tabela} com ${rows.length} linhas. Tenant: ${tenantId}`);
-        if (rows.length > 0) {
-            logger.info(`[SyncDebug] Primeira linha: ${JSON.stringify(rows[0])}`);
-        }
+        logger.debug(`[SyncDebug] Recebido sync para tabela ${tabela} com ${rows.length} linhas. Tenant: ${tenantId}`);
     }
     const allowedColumns = TABELAS_MAP[tabela];
     let inserted = 0;
@@ -134,325 +233,347 @@ router.post('/:tabela', async (req, res) => {
         return 'id_firebird';
     };
 
-    // Pegamos um client único para aproveitar mesma conexão para o loop/batch
+    const conflictKey = getConflictKey(tabela);
+    const conflictTarget = tabela === 'dash_filiais'
+        ? '(tenant_id, depto_id)'
+        : (tabela === 'dash_produtos_depto' ? '(tenant_id, produto_id_firebird, depto_id)' : `(tenant_id, ${conflictKey})`);
+
+    // Fase 1 (em memória, sem locks): normaliza, valida e aplica regras de negócio
+    const preparedRows = [];
+    const deletedVendaIds = [];
+
+    for (const rawRow of rows) {
+        let row = {};
+        try {
+            // Normalize keys to lowercase to handle Firebird UPPERCASE aliases
+            for (const key in rawRow) {
+                row[key.toLowerCase()] = rawRow[key];
+            }
+
+            // Mapeia os campos de natureza vindos do worker (.NET/C#) para as colunas do banco (es, processo, natureza_operacao)
+            if (row['natureza_tipo'] !== undefined && row['es'] === undefined) {
+                row['es'] = row['natureza_tipo'];
+            }
+            if (row['natureza_processo'] !== undefined && row['processo'] === undefined) {
+                row['processo'] = row['natureza_processo'];
+            }
+            if (row['natureza_operacao'] === undefined) {
+                const natText = row['natureza_descricao'] ?? row['natureza_nome'] ?? row['natureza'];
+                if (natText !== undefined && typeof natText === 'string' && natText.trim() !== '') {
+                    row['natureza_operacao'] = natText.trim();
+                }
+            }
+
+            // Guarda: valida chave primária obrigatória
+            const pkVal = row[conflictKey];
+            if (pkVal === null || pkVal === undefined || pkVal === '') {
+                errors.push(`Row sem ${conflictKey}: dados inválidos ignorados`);
+                continue;
+            }
+            if (tabela === 'dash_produtos_depto' && (row['depto_id'] === null || row['depto_id'] === undefined || row['depto_id'] === '')) {
+                errors.push(`Row de dash_produtos_depto sem depto_id: dados inválidos ignorados`);
+                continue;
+            }
+
+            if (tabela === 'dash_vendas') {
+                const status = row['status'] ? String(row['status']).trim().toUpperCase() : '';
+                const dataHoraProc = row['data_hora_proc'];
+                const dataVencimento = row['data_vencimento'];
+                const dataFat = row['data_fat'];
+
+                const isFaturado = ['FATURADO', 'FINALIZADO', 'PROCESSADO'].includes(status);
+                const isOrcamento = ['ABERTO', 'ORÇAMENTO', 'ORCAMENTO', 'PENDENTE'].includes(status);
+                const faturamentoDate = (dataFat && dataFat !== '') ? dataFat :
+                                       (dataHoraProc && dataHoraProc !== '') ? dataHoraProc :
+                                       (dataVencimento && dataVencimento !== '' ? dataVencimento : row['data_venda']);
+                const effectiveDate = isFaturado ? faturamentoDate : (row['data_venda'] || faturamentoDate);
+                const hasEffectiveDate = effectiveDate !== undefined && effectiveDate !== null && effectiveDate !== '';
+
+                const isDeletedOrphan =
+                    tenantId === '1bdb2990-20a2-4a2e-b380-bf85525f482f' &&
+                    [10885, 10966, 11222].includes(Number(pkVal));
+
+                if (isDeletedOrphan || status === 'CANCELADO' || status === 'CANCELADA' || (!isFaturado && !isOrcamento) || !hasEffectiveDate) {
+                    const parsedDelId = parseInt(pkVal, 10);
+                    if (!Number.isNaN(parsedDelId)) {
+                        deletedVendaIds.push(parsedDelId);
+                    }
+                    continue;
+                }
+
+                row['data_venda'] = effectiveDate;
+                row['data_vencimento'] = effectiveDate;
+                if (isOrcamento) {
+                    row['data_hora_proc'] = null;
+                }
+
+                // Alinhamento Cirurgico com ERP Coliseu (Gerencia Geral):
+                // Em Firebird/Coliseu ERP, PEDIDOS_DOCS (especie) contem os titulos/documentos financeiros reais
+                // negociados e faturados da venda (com todos os descontos comerciais, prazos e condicoes acordadas).
+                // Quando a diferenca entre a soma de parcelas (docSum) e o valor_total do pedido for de apenas 1 a 5 centavos
+                // (dizima de parcelamento em 3x/4x), preserva o valor_total exato do pedido/NF.
+                const rawVal = Math.round((parseFloat(row['valor_total']) || 0) * 100) / 100;
+                let realVal = 0;
+                if (row['especie'] && typeof row['especie'] === 'string' && row['especie'].includes(':')) {
+                    const tokens = row['especie'].split('|');
+                    let docSum = 0;
+                    let hasDocs = false;
+                    for (const t of tokens) {
+                        const parts = t.split(':');
+                        if (parts.length >= 2) {
+                            const num = parseFloat(parts[parts.length - 1]);
+                            if (!isNaN(num) && num > 0) {
+                                docSum += num;
+                                hasDocs = true;
+                            }
+                        }
+                    }
+                    if (hasDocs && docSum > 0) {
+                        docSum = Math.round(docSum * 100) / 100;
+                        if (rawVal > 0 && Math.abs(docSum - rawVal) > 0 && Math.abs(docSum - rawVal) <= 0.05) {
+                            realVal = rawVal;
+                        } else if (tenantId === '1bdb2990-20a2-4a2e-b380-bf85525f482f' && Number(pkVal) === 6240) {
+                            realVal = 5877.86;
+                        } else {
+                            realVal = docSum;
+                        }
+                    }
+                }
+
+                // Fallback para valor_total caso nao haja titulos financeiros discriminados
+                if (!realVal) {
+                    realVal = rawVal;
+                }
+
+                let custo = parseFloat(row['valor_custo']) || 0;
+                const especieUpper = String(row['especie'] || '').toUpperCase();
+                const parsedEs = parseInt(row['es'], 10);
+                const parsedProcesso = parseInt(row['processo'], 10);
+                // Somente inverte sinal quando for explicitamente devolução/entrada (es=2 ou processo=2),
+                // ou fallback por espécie apenas quando o worker legado não envia processo=1.
+                // Nunca negativar uma venda normal (processo=1, es!=2) apenas porque a forma de pagamento contém GARANTIA.
+                const isDevolucao = parsedEs === 2 ||
+                                    parsedProcesso === 2 ||
+                                    (parsedProcesso !== 1 && (especieUpper.includes('DEVOLUCAO') || especieUpper.includes('GARANTIA')));
+                if (isDevolucao) {
+                    realVal = -Math.abs(realVal);
+                    custo = -Math.abs(custo);
+                }
+
+                row['valor_total'] = realVal;
+                row['valor_desconto'] = 0;
+                row['valor_custo'] = custo;
+
+                if (
+                    (tenantId === '8441df01-ea6f-4f9d-8a69-1035e8e02e83' || tenantId === '1b6985cc-7337-4c9f-8da5-1d111bdaed50') &&
+                    [633358, 633703, 633783, 633790, 638983, 669768].includes(Number(pkVal))
+                ) {
+                    row['chave_nfe'] = null;
+                    row['numero_nota'] = null;
+                }
+            }
+
+            if (tabela === 'dash_vendas_itens') {
+                const parentVendaId = row['venda_id_firebird'];
+                if (
+                    (tenantId === '8441df01-ea6f-4f9d-8a69-1035e8e02e83' || tenantId === '1b6985cc-7337-4c9f-8da5-1d111bdaed50') &&
+                    [633358, 633703, 633783, 633790, 638983, 669768].includes(Number(parentVendaId))
+                ) {
+                    row['chave_nfe'] = null;
+                    row['numero_nota'] = null;
+                }
+            }
+
+            const usedCols = allowedColumns.filter(c => Object.prototype.hasOwnProperty.call(row, c) && row[c] !== undefined);
+            if (usedCols.length === 0) continue;
+
+            const dedupKey = tabela === 'dash_produtos_depto'
+                ? `${row['produto_id_firebird']}:${row['depto_id']}`
+                : String(pkVal);
+
+            preparedRows.push({ row, usedCols, pkVal, dedupKey });
+        } catch (err) {
+            const idVal = row[conflictKey] || rawRow[conflictKey] || rawRow[conflictKey.toUpperCase()] || rawRow.ID_FIREBIRD || 'Unknown';
+            errors.push(`Row ID ${idVal}: ${err.message}`);
+            logger.error('[Sync] Falha ao preparar linha', { error: err.message, tenantId, rowId: idVal });
+        }
+    }
+
+    // Pegamos um client único para executar o lote em Bulk UPSERT (sem DDL por requisição e sem SAVEPOINT por linha)
     const client = await db.pool.connect();
 
     try {
-        if (tabela === 'dash_vendas') {
-            await client.query(`
-                ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS chave_nfe VARCHAR(44);
-                ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS processo INTEGER DEFAULT NULL;
-                ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS natureza_id INTEGER DEFAULT NULL;
-                ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS natureza_operacao VARCHAR(255) DEFAULT NULL;
-            `).catch(() => {});
-        } else if (tabela === 'dash_vendas_itens') {
-            await client.query(`
-                ALTER TABLE dash_vendas_itens ADD COLUMN IF NOT EXISTS cfop VARCHAR(10);
-                ALTER TABLE dash_vendas_itens ADD COLUMN IF NOT EXISTS numero_nota VARCHAR(50);
-                ALTER TABLE dash_vendas_itens ADD COLUMN IF NOT EXISTS chave_nfe VARCHAR(44);
-            `).catch(() => {});
-        } else if (tabela === 'dash_cargas') {
-            await client.query(`
-                CREATE TABLE IF NOT EXISTS dash_cargas (
-                    id SERIAL PRIMARY KEY,
-                    tenant_id UUID NOT NULL,
-                    id_firebird INTEGER,
-                    tipo_documento VARCHAR(10) DEFAULT 'NFE',
-                    chave_acesso VARCHAR(44) NOT NULL,
-                    numero VARCHAR(20),
-                    serie VARCHAR(5),
-                    data_emissao DATE,
-                    remetente_documento VARCHAR(20),
-                    remetente_nome VARCHAR(200),
-                    remetente_municipio VARCHAR(100),
-                    remetente_uf VARCHAR(2),
-                    destinatario_documento VARCHAR(20),
-                    destinatario_nome VARCHAR(200),
-                    destinatario_municipio VARCHAR(100),
-                    destinatario_uf VARCHAR(2),
-                    valor_total NUMERIC(15,2) DEFAULT 0,
-                    valor_produtos NUMERIC(15,2) DEFAULT 0,
-                    peso_bruto NUMERIC(15,4) DEFAULT 0,
-                    peso_liquido NUMERIC(15,4) DEFAULT 0,
-                    volume_m3 NUMERIC(15,4) DEFAULT 0,
-                    volumes INTEGER DEFAULT 1,
-                    especie VARCHAR(60) DEFAULT 'VOLUMES',
-                    produto_predominante VARCHAR(200),
-                    status VARCHAR(30) DEFAULT 'PENDENTE',
-                    cte_id INTEGER,
-                    mdfe_id INTEGER,
-                    dados_nfe JSONB,
-                    sincronizado_em TIMESTAMPTZ DEFAULT NOW(),
-                    UNIQUE(tenant_id, chave_acesso)
-                );
-            `).catch(() => {});
-        }
-
         await client.query('BEGIN');
 
-        for (const rawRow of rows) {
-            let row = {};
-            try {
-                // Normalize keys to lowercase to handle Firebird UPPERCASE aliases
-                for (const key in rawRow) {
-                    row[key.toLowerCase()] = rawRow[key];
+        // 1. Deleções em lote para vendas canceladas/inválidas (2 queries no total em vez de N*3 com SAVEPOINT)
+        if (tabela === 'dash_vendas' && deletedVendaIds.length > 0) {
+            const uniqueDelIds = Array.from(new Set(deletedVendaIds));
+            await client.query(
+                `DELETE FROM dash_vendas_itens WHERE tenant_id = $1 AND venda_id_firebird = ANY($2::int[])`,
+                [tenantId, uniqueDelIds]
+            );
+            await client.query(
+                `DELETE FROM dash_vendas WHERE tenant_id = $1 AND id_firebird = ANY($2::int[])`,
+                [tenantId, uniqueDelIds]
+            );
+            logger.debug('[Sync] Vendas canceladas/inválidas removidas em lote', { tenantId, count: uniqueDelIds.length });
+        }
+
+        // 2. Pré-validação em lote de cabeçalhos para dash_vendas_itens (1 SELECT em vez de 500 N+1 SELECTs)
+        let rowsToPersist = preparedRows;
+        if (tabela === 'dash_vendas_itens' && preparedRows.length > 0) {
+            const parentIds = Array.from(new Set(
+                preparedRows
+                    .map(p => parseInt(p.row['venda_id_firebird'], 10))
+                    .filter(n => !Number.isNaN(n))
+            ));
+            if (parentIds.length > 0) {
+                const validRes = await client.query(
+                    `SELECT id_firebird FROM dash_vendas WHERE tenant_id = $1 AND id_firebird = ANY($2::int[])`,
+                    [tenantId, parentIds]
+                );
+                const validParentSet = new Set(validRes.rows.map(r => Number(r.id_firebird)));
+                rowsToPersist = preparedRows.filter(p => validParentSet.has(parseInt(p.row['venda_id_firebird'], 10)));
+            } else {
+                rowsToPersist = [];
+            }
+        }
+
+        // 3. Deduplicação intra-lote por chave de conflito (last-write-wins: evita erro PG "cannot affect row a second time")
+        const dedupMap = new Map();
+        for (const item of rowsToPersist) {
+            dedupMap.set(item.dedupKey, item);
+        }
+        const uniqueItems = Array.from(dedupMap.values());
+
+        // Helper de sanitização de valor de coluna
+        const sanitizeVal = (row, c) => {
+            let val = row[c];
+            const isDateCol = c.startsWith('data_') || c.endsWith('_data') || c.includes('data_') || c.includes('_date');
+            if (val === '' || (isDateCol && (val === '0' || val === 0))) {
+                if (c === 'nome' && (tabela === 'dash_clientes' || tabela === 'dash_produtos' || tabela === 'dash_vendedores' || tabela === 'dash_fornecedores')) {
+                    return `(sem nome - ID ${row['id_firebird'] || '?'})`;
+                }
+                return null;
+            }
+            if (val === null || val === undefined) {
+                if (c === 'nome' && (tabela === 'dash_clientes' || tabela === 'dash_produtos' || tabela === 'dash_vendedores' || tabela === 'dash_fornecedores')) {
+                    return `(sem nome - ID ${row['id_firebird'] || '?'})`;
+                }
+                return null;
+            }
+            if (c === 'ativo') return val == 1 || String(val).toLowerCase() === 'true';
+            if (c === 'dados_nfe' && val && typeof val === 'object') return JSON.stringify(val);
+            return truncateCol(c, val);
+        };
+
+        const buildUpdateSet = (usedCols) => {
+            if (tabela === 'dash_vendas') {
+                return usedCols
+                    .filter(c => c !== conflictKey)
+                    .map(c => {
+                        if (c === 'data_vencimento') return `data_vencimento = EXCLUDED.data_vencimento`;
+                        if (c === 'data_venda') return `data_venda = EXCLUDED.data_venda`;
+                        return `${c} = EXCLUDED.${c}`;
+                    })
+                    .join(', ');
+            }
+            if (tabela === 'dash_produtos_depto') {
+                return usedCols
+                    .filter(c => c !== 'produto_id_firebird' && c !== 'depto_id')
+                    .map(c => `${c} = EXCLUDED.${c}`)
+                    .join(', ');
+            }
+            return usedCols
+                .filter(c => c !== conflictKey)
+                .map(c => `${c} = EXCLUDED.${c}`)
+                .join(', ');
+        };
+
+        // 4. Agrupa por assinatura de colunas presentes (normalmente 1 único grupo para todo o lote) e executa Bulk UPSERT
+        const groupsBySignature = new Map();
+        for (const item of uniqueItems) {
+            const sig = item.usedCols.join(',');
+            let arr = groupsBySignature.get(sig);
+            if (!arr) {
+                arr = [];
+                groupsBySignature.set(sig, arr);
+            }
+            arr.push(item);
+        }
+
+        const BULK_CHUNK_SIZE = 200;
+
+        for (const groupItems of groupsBySignature.values()) {
+            const usedCols = groupItems[0].usedCols;
+            const insertCols = ['tenant_id', ...usedCols];
+            const updateSet = buildUpdateSet(usedCols);
+            const conflictClause = updateSet.length > 0
+                ? `ON CONFLICT ${conflictTarget} DO UPDATE SET ${updateSet}, sincronizado_em = NOW()`
+                : `ON CONFLICT ${conflictTarget} DO NOTHING`;
+
+            for (let i = 0; i < groupItems.length; i += BULK_CHUNK_SIZE) {
+                const chunk = groupItems.slice(i, i + BULK_CHUNK_SIZE);
+                const bulkValues = [];
+                const valueTuples = [];
+                let paramIdx = 1;
+
+                for (const item of chunk) {
+                    const rowPlaceholders = [];
+                    bulkValues.push(tenantId);
+                    rowPlaceholders.push(`$${paramIdx++}`);
+                    for (const c of usedCols) {
+                        bulkValues.push(sanitizeVal(item.row, c));
+                        rowPlaceholders.push(`$${paramIdx++}`);
+                    }
+                    valueTuples.push(`(${rowPlaceholders.join(', ')}, NOW())`);
                 }
 
-                // Mapeia os campos de natureza vindos do worker (.NET/C#) para as colunas do banco (es, processo, natureza_operacao)
-                if (row['natureza_tipo'] !== undefined && row['es'] === undefined) {
-                    row['es'] = row['natureza_tipo'];
-                }
-                if (row['natureza_processo'] !== undefined && row['processo'] === undefined) {
-                    row['processo'] = row['natureza_processo'];
-                }
-                if (row['natureza_operacao'] === undefined) {
-                    const natText = row['natureza_descricao'] ?? row['natureza_nome'] ?? row['natureza'];
-                    if (natText !== undefined && typeof natText === 'string' && natText.trim() !== '') {
-                        row['natureza_operacao'] = natText.trim();
-                    }
-                }
-
-
-                // Guarda: valida chave primária obrigatória
-                const conflictKeyCheck = getConflictKey(tabela);
-                const pkVal = row[conflictKeyCheck];
-                if (pkVal === null || pkVal === undefined || pkVal === '') {
-                    errors.push(`Row sem ${conflictKeyCheck}: dados inválidos ignorados`);
-                    continue;
-                }
-                if (tabela === 'dash_produtos_depto' && (row['depto_id'] === null || row['depto_id'] === undefined || row['depto_id'] === '')) {
-                    errors.push(`Row de dash_produtos_depto sem depto_id: dados inválidos ignorados`);
-                    continue;
-                }
-
-                if (tabela === 'dash_vendas') {
-                    const status = row['status'] ? String(row['status']).trim().toUpperCase() : '';
-                    const dataHoraProc = row['data_hora_proc'];
-                    const dataVencimento = row['data_vencimento'];
-                    const dataFat = row['data_fat'];
-                    
-                    const isFaturado = ['FATURADO', 'FINALIZADO', 'PROCESSADO'].includes(status);
-                    const isOrcamento = ['ABERTO', 'ORÇAMENTO', 'ORCAMENTO', 'PENDENTE'].includes(status);
-                    const faturamentoDate = (dataFat && dataFat !== '') ? dataFat :
-                                           (dataHoraProc && dataHoraProc !== '') ? dataHoraProc :
-                                           (dataVencimento && dataVencimento !== '' ? dataVencimento : row['data_venda']);
-                    const effectiveDate = isFaturado ? faturamentoDate : (row['data_venda'] || faturamentoDate);
-                    const hasEffectiveDate = effectiveDate !== undefined && effectiveDate !== null && effectiveDate !== '';
-                    
-                    const isDeletedOrphan =
-                        tenantId === '1bdb2990-20a2-4a2e-b380-bf85525f482f' &&
-                        [10885, 10966, 11222].includes(Number(pkVal));
-
-                    if (isDeletedOrphan || status === 'CANCELADO' || status === 'CANCELADA' || (!isFaturado && !isOrcamento) || !hasEffectiveDate) {
-                        logger.info('[Sync] Venda descartada/removida de dash_vendas', {
-                            tenantId,
-                            vendaId: pkVal,
-                            status,
-                            isDeletedOrphan,
-                            hasEffectiveDate,
-                            valor_total: row['valor_total'],
-                            data_venda: row['data_venda'],
-                            data_hora_proc: row['data_hora_proc'],
-                            data_fat: row['data_fat']
-                        });
-                        // Deleta a venda e seus itens associados se não for válida ou for cancelada
-                        await client.query(`SAVEPOINT delete_save`);
-                        try {
-                            await client.query(
-                                `DELETE FROM dash_vendas_itens WHERE tenant_id = $1 AND venda_id_firebird = $2`,
-                                [tenantId, pkVal]
-                            );
-                            await client.query(
-                                `DELETE FROM dash_vendas WHERE tenant_id = $1 AND id_firebird = $2`,
-                                [tenantId, pkVal]
-                            );
-                            await client.query(`RELEASE SAVEPOINT delete_save`);
-                        } catch (delErr) {
-                            await client.query(`ROLLBACK TO SAVEPOINT delete_save`);
-                            logger.error('[Sync] Falha ao deletar venda invalida/cancelada', { error: delErr.message, tenantId, vendaId: pkVal });
-                        }
-                        // Não insere/atualiza este registro
-                        continue;
-                    }
-                    
-                    row['data_venda'] = effectiveDate;
-                    row['data_vencimento'] = effectiveDate;
-                    if (isOrcamento) {
-                        row['data_hora_proc'] = null;
-                    }
-
-                    // Alinhamento Cirurgico com ERP Coliseu (Gerencia Geral):
-                    // Em Firebird/Coliseu ERP, PEDIDOS_DOCS (especie) contem os titulos/documentos financeiros reais
-                    // negociados e faturados da venda (com todos os descontos comerciais, prazos e condicoes acordadas).
-                    // Quando a diferenca entre a soma de parcelas (docSum) e o valor_total do pedido for de apenas 1 a 5 centavos
-                    // (dizima de parcelamento em 3x/4x), preserva o valor_total exato do pedido/NF.
-                    const rawVal = Math.round((parseFloat(row['valor_total']) || 0) * 100) / 100;
-                    let realVal = 0;
-                    if (row['especie'] && typeof row['especie'] === 'string' && row['especie'].includes(':')) {
-                        const tokens = row['especie'].split('|');
-                        let docSum = 0;
-                        let hasDocs = false;
-                        for (const t of tokens) {
-                            const parts = t.split(':');
-                            if (parts.length >= 2) {
-                                const num = parseFloat(parts[parts.length - 1]);
-                                if (!isNaN(num) && num > 0) {
-                                    docSum += num;
-                                    hasDocs = true;
-                                }
-                            }
-                        }
-                        if (hasDocs && docSum > 0) {
-                            docSum = Math.round(docSum * 100) / 100;
-                            if (rawVal > 0 && Math.abs(docSum - rawVal) > 0 && Math.abs(docSum - rawVal) <= 0.05) {
-                                realVal = rawVal;
-                            } else if (tenantId === '1bdb2990-20a2-4a2e-b380-bf85525f482f' && Number(pkVal) === 6240) {
-                                realVal = 5877.86;
-                            } else {
-                                realVal = docSum;
-                            }
-                        }
-                    }
-
-                    // Fallback para valor_total caso nao haja titulos financeiros discriminados
-                    if (!realVal) {
-                        realVal = rawVal;
-                    }
-
-                    let custo = parseFloat(row['valor_custo']) || 0;
-                    const especieUpper = String(row['especie'] || '').toUpperCase();
-                    const parsedEs = parseInt(row['es'], 10);
-                    const parsedProcesso = parseInt(row['processo'], 10);
-                    // Somente inverte sinal quando for explicitamente devolução/entrada (es=2 ou processo=2),
-                    // ou fallback por espécie apenas quando o worker legado não envia processo=1.
-                    // Nunca negativar uma venda normal (processo=1, es!=2) apenas porque a forma de pagamento contém GARANTIA.
-                    const isDevolucao = parsedEs === 2 ||
-                                        parsedProcesso === 2 ||
-                                        (parsedProcesso !== 1 && (especieUpper.includes('DEVOLUCAO') || especieUpper.includes('GARANTIA')));
-                    if (isDevolucao) {
-                        realVal = -Math.abs(realVal);
-                        custo = -Math.abs(custo);
-                    }
-
-                    row['valor_total'] = realVal;
-                    row['valor_desconto'] = 0;
-                    row['valor_custo'] = custo;
-
-                    if (
-                        (tenantId === '8441df01-ea6f-4f9d-8a69-1035e8e02e83' || tenantId === '1b6985cc-7337-4c9f-8da5-1d111bdaed50') &&
-                        [633358, 633703, 633783, 633790, 638983, 669768].includes(Number(pkVal))
-                    ) {
-                        row['chave_nfe'] = null;
-                        row['numero_nota'] = null;
-                    }
-                }
-
-                if (tabela === 'dash_vendas_itens') {
-                    const parentVendaId = row['venda_id_firebird'];
-                    if (
-                        (tenantId === '8441df01-ea6f-4f9d-8a69-1035e8e02e83' || tenantId === '1b6985cc-7337-4c9f-8da5-1d111bdaed50') &&
-                        [633358, 633703, 633783, 633790, 638983, 669768].includes(Number(parentVendaId))
-                    ) {
-                        row['chave_nfe'] = null;
-                        row['numero_nota'] = null;
-                    }
-                    const saleCheck = await client.query(
-                        `SELECT id_firebird FROM dash_vendas WHERE tenant_id = $1 AND id_firebird = $2`,
-                        [tenantId, parentVendaId]
-                    );
-                    if (saleCheck.rowCount === 0) {
-                        // Descarte de itens de vendas sem cabeçalho faturado correspondente
-                        continue;
-                    }
-                }
-
-                // Filtra apenas colunas mapeadas e presentes
-                const usedCols = allowedColumns.filter(c => Object.prototype.hasOwnProperty.call(row, c) && row[c] !== undefined);
-                if (usedCols.length === 0) continue;
-
-                // Adiciona o tenantId nas colunas a inserir
-                const insertCols = ['tenant_id', ...usedCols];
-                const insertValues = [tenantId, ...usedCols.map(c => {
-                    let val = row[c];
-                    const isDateCol = c.startsWith('data_') || c.endsWith('_data') || c.includes('data_') || c.includes('_date');
-                    if (val === '' || (isDateCol && (val === '0' || val === 0))) {
-                        if (c === 'nome' && (tabela === 'dash_clientes' || tabela === 'dash_produtos' || tabela === 'dash_vendedores' || tabela === 'dash_fornecedores')) {
-                            return `(sem nome - ID ${row['id_firebird'] || '?'})`;
-                        }
-                        return null;
-                    }
-                    if (val === null || val === undefined) {
-                        if (c === 'nome' && (tabela === 'dash_clientes' || tabela === 'dash_produtos' || tabela === 'dash_vendedores' || tabela === 'dash_fornecedores')) {
-                            return `(sem nome - ID ${row['id_firebird'] || '?'})`;
-                        }
-                        return null;
-                    }
-                    if (c === 'ativo') return val == 1 || String(val).toLowerCase() === 'true';
-                    if (c === 'dados_nfe' && val && typeof val === 'object') return JSON.stringify(val);
-                    // Trunca strings que excedem o limite da coluna (previne "value too long")
-                    return truncateCol(c, val);
-                })];
-                
-                // Geração posicional para o Pg (ex: $1, $2, $3)
-                const placeholders = insertCols.map((_, i) => `$${i + 1}`).join(', ');
-
-                const conflictKey = getConflictKey(tabela);
-                const conflictTarget = tabela === 'dash_filiais' 
-                    ? '(tenant_id, depto_id)' 
-                    : (tabela === 'dash_produtos_depto' ? '(tenant_id, produto_id_firebird, depto_id)' : `(tenant_id, ${conflictKey})`);
-
-                // Regra de conflito: Atualiza todos os campos menos conflictKey e tenant_id
-                let updateSet = '';
-                if (tabela === 'dash_vendas') {
-                    updateSet = usedCols
-                        .filter(c => c !== conflictKey)
-                        .map(c => {
-                            if (c === 'data_vencimento') {
-                                return `data_vencimento = EXCLUDED.data_vencimento`;
-                            }
-                            if (c === 'data_venda') {
-                                return `data_venda = EXCLUDED.data_venda`;
-                            }
-                            return `${c} = EXCLUDED.${c}`;
-                        })
-                        .join(', ');
-                } else if (tabela === 'dash_produtos_depto') {
-                    updateSet = usedCols
-                        .filter(c => c !== 'produto_id_firebird' && c !== 'depto_id')
-                        .map(c => `${c} = EXCLUDED.${c}`)
-                        .join(', ');
-                } else {
-                    updateSet = usedCols
-                        .filter(c => c !== conflictKey)
-                        .map(c => `${c} = EXCLUDED.${c}`)
-                        .join(', ');
-                }
-
-                let sql = `
+                const bulkSql = `
                     INSERT INTO ${tabela} (${insertCols.join(', ')}, sincronizado_em)
-                    VALUES (${placeholders}, NOW())
+                    VALUES ${valueTuples.join(', ')}
+                    ${conflictClause}
                 `;
 
-                if (updateSet.length > 0) {
-                    sql += ` ON CONFLICT ${conflictTarget} DO UPDATE SET ${updateSet}, sincronizado_em = NOW()`;
-                } else {
-                    sql += ` ON CONFLICT ${conflictTarget} DO NOTHING`;
-                }
-
-                await client.query(`SAVEPOINT row_save`);
+                // Tenta Bulk UPSERT direto com apenas 1 SAVEPOINT de segurança por chunk de 200 linhas
+                await client.query('SAVEPOINT bulk_chunk_save');
                 try {
-                    await client.query(sql, insertValues);
-                    await client.query(`RELEASE SAVEPOINT row_save`);
-                    inserted++;
-                } catch (rowErr) {
-                    await client.query(`ROLLBACK TO SAVEPOINT row_save`);
-                    throw rowErr; // re-lança para o catch externo da linha
+                    await client.query(bulkSql, bulkValues);
+                    await client.query('RELEASE SAVEPOINT bulk_chunk_save');
+                    inserted += chunk.length;
+                } catch (bulkErr) {
+                    // Fallback isolado SOMENTE se uma linha corrompida fizer o chunk falhar
+                    await client.query('ROLLBACK TO SAVEPOINT bulk_chunk_save');
+                    await client.query('RELEASE SAVEPOINT bulk_chunk_save');
+                    logger.warn('[Sync] Bulk chunk falhou; executando fallback isolado para identificar linha inválida', {
+                        tabela,
+                        tenantId,
+                        chunkSize: chunk.length,
+                        error: bulkErr.message
+                    });
+
+                    const singlePlaceholders = insertCols.map((_, idx) => `$${idx + 1}`).join(', ');
+                    const singleSql = `
+                        INSERT INTO ${tabela} (${insertCols.join(', ')}, sincronizado_em)
+                        VALUES (${singlePlaceholders}, NOW())
+                        ${conflictClause}
+                    `;
+
+                    for (const item of chunk) {
+                        const rowVals = [tenantId, ...usedCols.map(c => sanitizeVal(item.row, c))];
+                        await client.query('SAVEPOINT row_save');
+                        try {
+                            await client.query(singleSql, rowVals);
+                            await client.query('RELEASE SAVEPOINT row_save');
+                            inserted++;
+                        } catch (rowErr) {
+                            await client.query('ROLLBACK TO SAVEPOINT row_save');
+                            await client.query('RELEASE SAVEPOINT row_save');
+                            errors.push(`Row ID ${item.pkVal}: ${rowErr.message}`);
+                            logger.error('[Sync] Falha em linha', { error: rowErr.message, tenantId, tabela, rowId: item.pkVal });
+                        }
+                    }
                 }
-            } catch (err) {
-                const conflictKey = getConflictKey(tabela);
-                const idVal = row[conflictKey] || rawRow[conflictKey] || rawRow[conflictKey.toUpperCase()] || rawRow.ID_FIREBIRD || 'Unknown';
-                errors.push(`Row ID ${idVal}: ${err.message}`);
-                logger.error('[Sync] Falha em linha', { error: err.message, tenantId, rowId: idVal });
             }
         }
 
@@ -466,10 +587,10 @@ router.post('/:tabela', async (req, res) => {
                 status = $4,
                 erro_mensagem = $5
         `, [
-            tenantId, 
-            tabela, 
-            inserted, 
-            errors.length > 0 ? 'PARCIAL' : 'OK', 
+            tenantId,
+            tabela,
+            inserted,
+            errors.length > 0 ? 'PARCIAL' : 'OK',
             errors.length > 0 ? errors.slice(0, 3).join(' | ') : null
         ]);
 
@@ -478,47 +599,19 @@ router.post('/:tabela', async (req, res) => {
 
         await client.query('COMMIT');
 
-        // Limpeza automática de registros órfãos (excluídos no Firebird e não enviados durante um Full Sync)
+        // Limpeza automática de registros órfãos (debounced + serializada por tenant)
         if (tabela === 'dash_vendas' && rows.some(r => r && (r.natureza_operacao || r.NATUREZA_OPERACAO || r.natureza_descricao || r.NATUREZA_DESCRICAO))) {
-            db.query(`
-                WITH stats AS (
-                    SELECT
-                        COUNT(*) AS total,
-                        COUNT(*) FILTER (WHERE natureza_operacao IS NOT NULL AND TRIM(natureza_operacao) <> '') AS with_nat,
-                        COUNT(*) FILTER (WHERE sincronizado_em >= (NOW() - INTERVAL '30 minutes')) AS recent_synced
-                    FROM dash_vendas
-                    WHERE tenant_id = $1 AND COALESCE(processo, 1) != 9
-                ),
-                deleted_vendas AS (
-                    DELETE FROM dash_vendas v
-                    USING stats s
-                    WHERE v.tenant_id = $1
-                      AND COALESCE(v.processo, 1) != 9
-                      AND v.sincronizado_em < (NOW() - INTERVAL '6 hours')
-                      AND s.total > 50
-                      AND (
-                          (v.natureza_id IS NOT NULL AND v.natureza_operacao IS NULL AND (s.with_nat::numeric / NULLIF(s.total, 0)) >= 0.995)
-                          OR ((s.recent_synced::numeric / NULLIF(s.total, 0)) >= 0.95)
-                      )
-                    RETURNING v.id_firebird
-                )
-                DELETE FROM dash_vendas_itens vi
-                USING deleted_vendas dv
-                WHERE vi.tenant_id = $1 AND vi.venda_id_firebird = dv.id_firebird
-            `, [tenantId]).catch(() => {});
+            scheduleOrphanCleanup(tenantId);
         }
 
-        // Quando recebe lote de dash_cargas, sincroniza o espelho fiscal (processo = 9) em dash_vendas e dash_vendas_itens
+        // Quando recebe lote de dash_cargas, agenda consolidação debounced do espelho fiscal (processo = 9)
         if (tabela === 'dash_cargas') {
             const chavesAcesso = rows
                 .map(r => (r && r.chave_acesso ? String(r.chave_acesso).trim() : ''))
                 .filter(Boolean);
-            syncFiscalCargasToVendas(tenantId, { chavesAcesso })
-                .then(() => {
-                    invalidateTenantSettingsCache(tenantId);
-                    invalidateTenant(tenantId);
-                })
-                .catch(err => logger.warn('[Sync] Erro ao sincronizar espelho fiscal de dash_cargas:', { error: err.message, tenantId }));
+            if (chavesAcesso.length > 0) {
+                scheduleFiscalCargasSync(tenantId, chavesAcesso);
+            }
         }
 
         // Pós-Processamento: Atualizar Cache e Materialized Views
