@@ -155,12 +155,71 @@ const COL_MAX_LENGTH = {
     periodo: 50
 };
 
+// Limites de precisão para colunas DECIMAL/NUMERIC no PostgreSQL
+// Previne "numeric field overflow" causado por valores extremos/corrompidos no Firebird
+const COL_NUMERIC_LIMITS = {
+    // DECIMAL(5,2) -> max 999.99
+    percentual: { max: 999.99, scale: 2 },
+    // DECIMAL(10,2) -> max 99_999_999.99
+    desconto_item: { max: 99999999.99, scale: 2 },
+    // DECIMAL(15,3) -> max 999_999_999_999.999
+    quantidade: { max: 999999999999.999, scale: 3 },
+    estoque: { max: 999999999999.999, scale: 3 },
+    estoque_minimo: { max: 999999999999.999, scale: 3 },
+    peso_bruto: { max: 999999999999.999, scale: 3 },
+    peso_liquido: { max: 999999999999.999, scale: 3 },
+    volume_m3: { max: 999999999999.999, scale: 3 },
+    // DECIMAL(15,2) -> max 9_999_999_999_999.99
+    preco: { max: 9999999999999.99, scale: 2 },
+    custo: { max: 9999999999999.99, scale: 2 },
+    preco_unitario: { max: 9999999999999.99, scale: 2 },
+    custo_unitario: { max: 9999999999999.99, scale: 2 },
+    valor_total: { max: 9999999999999.99, scale: 2 },
+    valor_custo: { max: 9999999999999.99, scale: 2 },
+    valor_desconto: { max: 9999999999999.99, scale: 2 },
+    valor_vendas: { max: 9999999999999.99, scale: 2 },
+    valor_comissao: { max: 9999999999999.99, scale: 2 },
+    valor: { max: 9999999999999.99, scale: 2 },
+    valor_pago: { max: 9999999999999.99, scale: 2 },
+    valor_meta: { max: 9999999999999.99, scale: 2 },
+    valor_produtos: { max: 9999999999999.99, scale: 2 }
+};
+
 /** Trunca uma string ao limite da coluna, sem lançar erro */
 function truncateCol(col, val) {
     if (typeof val !== 'string') return val;
     const max = COL_MAX_LENGTH[col];
     if (max && val.length > max) return val.substring(0, max);
     return val;
+}
+
+/** Sanitiza e limita valores numéricos à precisão DECIMAL da coluna no PostgreSQL */
+function sanitizeNumericCol(col, val, tabela, rowId, tenantId) {
+    const spec = COL_NUMERIC_LIMITS[col];
+    if (!spec) return val;
+
+    const num = typeof val === 'number' ? val : Number(String(val).replace(',', '.'));
+    if (!Number.isFinite(num)) {
+        logger.warn('[Sync] Valor numérico não finito substituído por 0', { tabela, col, rowId, tenantId, raw: String(val).slice(0, 60) });
+        return 0;
+    }
+
+    const factor = Math.pow(10, spec.scale);
+    let rounded = Math.round(num * factor) / factor;
+    if (Math.abs(rounded) > spec.max) {
+        logger.warn('[Sync] Valor numérico excedeu precisão DECIMAL; ajustado para evitar overflow', {
+            tabela,
+            col,
+            rowId,
+            tenantId,
+            raw: rounded,
+            limit: spec.max
+        });
+        // Valores absurdamente fora da escala (ex: lixo binário / divisão por zero no Firebird)
+        // são zerados para não distorcer somatórios de BI nem rejeitar o lote.
+        return 0;
+    }
+    return rounded;
 }
 
 /**
@@ -464,6 +523,9 @@ router.post('/:tabela', async (req, res) => {
             }
             if (c === 'ativo') return val == 1 || String(val).toLowerCase() === 'true';
             if (c === 'dados_nfe' && val && typeof val === 'object') return JSON.stringify(val);
+            if (COL_NUMERIC_LIMITS[c]) {
+                return sanitizeNumericCol(c, val, tabela, row['id_firebird'] ?? row['produto_id_firebird'] ?? '?', tenantId);
+            }
             return truncateCol(c, val);
         };
 
