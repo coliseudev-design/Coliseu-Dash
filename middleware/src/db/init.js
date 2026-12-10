@@ -30,6 +30,14 @@ async function runInit() {
             logger.warn('[Init DB] views.sql não encontrado!');
         }
 
+        const metasMigPath = path.join(__dirname, 'migrations', '012_metas_e_marcas.sql');
+        if (fs.existsSync(metasMigPath)) {
+            logger.info('[Init DB] Executando migration 012_metas_e_marcas.sql...');
+            const metasSql = fs.readFileSync(metasMigPath, 'utf8');
+            await client.query(metasSql);
+            logger.info('[Init DB] Migration 012_metas_e_marcas.sql executada com sucesso.');
+        }
+
         logger.info('[Init DB] Banco de dados inicializado com sucesso.');
     } catch (err) {
         logger.error('[Init DB] Erro fatal na inicialização', err);

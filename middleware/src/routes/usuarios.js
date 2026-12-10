@@ -6,7 +6,7 @@ const bcrypt = require('bcryptjs');
 const db = require('../db/postgres');
 const config = require('../config/env');
 const logger = require('../config/logger');
-const { getUserPermissions } = require('../utils/rbac');
+const { getUserPermissions, invalidateRbacCache } = require('../utils/rbac');
 const { updateUserSettings } = require('../utils/tenantSettings');
 
 /**
@@ -15,7 +15,7 @@ const { updateUserSettings } = require('../utils/tenantSettings');
  */
 router.get('/', async (req, res) => {
     try {
-        let query = `SELECT id, tenant_id, email, nome, role, ativo, created_at, permissions, versao, filial_acesso, grupo_id FROM dash_usuarios`;
+        let query = `SELECT id, tenant_id, email, nome, role, ativo, created_at, permissions, versao, filial_acesso, grupo_id, COALESCE(is_promotora, false) AS is_promotora FROM dash_usuarios`;
         let params = [];
         
         if (req.tenant.id !== '00000000-0000-0000-0000-000000000000') {
@@ -752,6 +752,51 @@ router.put('/:id/visao-fiscal', async (req, res) => {
     } catch (err) {
         logger.error('[Usuarios] Erro ao alterar visão Fiscal/Gerencial', err);
         res.status(500).json({ error: 'Erro interno ao alterar visão Fiscal/Gerencial do usuário.' });
+    }
+});
+
+/**
+ * PUT /api/usuarios/:id/promotora
+ * Marca ou desmarca um usuário como Promotora (habilita metas de promotora e isolamento RLS por marca).
+ */
+router.put('/:id/promotora', async (req, res) => {
+    try {
+        const targetId = req.params.id;
+        const isPromotora = Boolean(req.body?.is_promotora);
+
+        const permissions = await getUserPermissions(req.user.sub || req.user.id, req.tenant.id);
+        const canChange = req.user.role === 'master' || req.user.role === 'admin' || permissions.includes('usuarios') || permissions.includes('cadastro_metas');
+        if (!canChange) {
+            return res.status(403).json({ error: 'Você não tem permissão para alterar o perfil de Promotora.' });
+        }
+
+        let query = `UPDATE dash_usuarios SET is_promotora = $1 WHERE id = $2`;
+        const params = [isPromotora, targetId];
+        if (req.tenant.id !== '00000000-0000-0000-0000-000000000000') {
+            query += ` AND tenant_id = $3`;
+            params.push(req.tenant.id);
+        }
+        query += ` RETURNING id, tenant_id, email, nome, is_promotora`;
+
+        const result = await db.query(query, params);
+        if (result.rowCount === 0) {
+            return res.status(404).json({ error: 'Usuário não encontrado.' });
+        }
+
+        invalidateRbacCache(result.rows[0].tenant_id);
+        logger.info('[Usuarios] Perfil promotora atualizado', {
+            targetId,
+            is_promotora: isPromotora,
+            by: req.user.email
+        });
+
+        res.json({
+            message: isPromotora ? 'Usuário definido como Promotora.' : 'Perfil de Promotora removido.',
+            user: result.rows[0]
+        });
+    } catch (err) {
+        logger.error('[Usuarios] Erro ao atualizar perfil promotora', err);
+        res.status(500).json({ error: 'Erro interno ao atualizar perfil promotora.' });
     }
 });
 

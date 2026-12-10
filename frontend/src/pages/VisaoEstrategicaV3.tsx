@@ -16,6 +16,7 @@ import { usePeriodStore } from '../store/periodStore'
 import { useBranch } from '../contexts/BranchContext'
 import { formatBRL, formatBRLCompact, formatNum } from '../utils/format'
 import FaturamentoPeriodoCard from '../components/bi/FaturamentoPeriodoCard'
+import MetaSpeedometerPanel from '../components/bi/MetaSpeedometerPanel'
 import clsx from 'clsx'
 
 const CustomTooltip = ({ active, payload, label }: any) => {
@@ -166,7 +167,14 @@ export default function VisaoEstrategicaV3() {
     compare_mode: compareMode
   }), [selectedVendedor, selectedMarca, compareMode])
 
+  const goalsParams = useMemo(() => ({
+    vendedor_id: selectedVendedor !== 'todas' ? selectedVendedor : undefined,
+    marca: selectedMarca !== 'todas' ? selectedMarca : undefined,
+    ...(compareMode === 'ano_acumulado' ? { period: 'ytd' } : {}),
+  }), [selectedVendedor, selectedMarca, compareMode])
+
   const visaoQuery = useBranchPeriodQuery<any>('/estatisticas/visao-estrategica', params)
+  const goalsQuery = useBranchPeriodQuery<any>('/bi/goals/summary', goalsParams)
   const vd = useBranchPeriodQuery<any>('/ranking/vendedores', { limit: 100, marca: selectedMarca !== 'todas' ? selectedMarca : undefined })
   const prod = useBranchPeriodQuery<any>('/ranking/produtos', { limit: 100, marca: selectedMarca !== 'todas' ? selectedMarca : undefined, vendedor_id: selectedVendedor !== 'todas' ? selectedVendedor : undefined })
   const cli = useBranchPeriodQuery<any>('/ranking/clientes', { limit: 100, marca: selectedMarca !== 'todas' ? selectedMarca : undefined, vendedor_id: selectedVendedor !== 'todas' ? selectedVendedor : undefined })
@@ -264,7 +272,7 @@ export default function VisaoEstrategicaV3() {
             >
               <option value="todas">Todos os Vendedores</option>
               {vd.data?.data?.map((v: any) => (
-                <option key={v.id || v.nome} value={v.nome}>{v.nome}</option>
+                <option key={v.id || v.nome} value={v.id || v.nome}>{v.nome}</option>
               ))}
             </select>
             <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary pointer-events-none" />
@@ -369,16 +377,30 @@ export default function VisaoEstrategicaV3() {
                 className={clsx(
                   "px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer inline-flex items-center gap-1.5",
                   viewMetric === 'metas'
-                    ? "bg-bg-primary text-text-primary shadow-xs border border-border"
+                    ? "bg-emerald-600 text-white shadow-xs"
                     : "text-text-secondary hover:text-text-primary"
                 )}
               >
-                <Target size={13} className="text-amber-500" /> Metas
+                <Target size={13} className={viewMetric === 'metas' ? 'text-white' : 'text-amber-500'} /> 🎯 Metas
               </button>
             </div>
           </div>
         </div>
 
+        {/* Card Body: MODO METAS COM VELOCÍMETRO SVG */}
+        {viewMetric === 'metas' ? (
+          <MetaSpeedometerPanel
+            realizado={goalsQuery.data?.meta_geral?.realizado ?? (compareMode === 'ano_acumulado' ? ytdAtual : faturamentoAtual)}
+            metaTotal={goalsQuery.data?.meta_geral?.meta_total ?? 0}
+            periodoLabel={
+              compareMode === 'ano_acumulado'
+                ? (data?.corte_label_atual || `Acumulado ${currentYear}`)
+                : (data?.periodo_atual_label || 'Consolidado no período')
+            }
+            isLoading={goalsQuery.isLoading}
+          />
+        ) : (
+        <>
         {/* Card Body: ANO ACUMULADO */}
         {compareMode === 'ano_acumulado' && (
           <div className="space-y-6">
@@ -578,6 +600,8 @@ export default function VisaoEstrategicaV3() {
               </div>
             </div>
           </div>
+        )}
+        </>
         )}
       </div>
 

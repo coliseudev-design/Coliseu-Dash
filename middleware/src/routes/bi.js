@@ -15,14 +15,23 @@ const {
 } = require('./filiais');
 const cfopUtil = require('../utils/cfop');
 const { getFiscalStockMap } = require('../utils/fiscalStock');
+const { getRegrasMarcasMetas, normalizeBrandKey } = require('../utils/tenantSettings');
+const {
+    sqlNormalizeBrand,
+    calculateBusinessDays,
+    getCoveredMonths,
+    resolvePeriodMetaTotal,
+    buildTenantBrandLookup,
+} = require('../utils/goalsHelper');
 
 function buildBiCacheKey(endpoint, req) {
     const tenantId = req.tenant?.id || 'anon';
     const nfFlag = cfopUtil.isOnlyNfSalesActive() ? `nf1:${cfopUtil.getActiveCfopsKey()}` : 'nf0';
     const sellersKey = Array.isArray(req.user?.allowedSellers) ? req.user.allowedSellers.join(',') : 'all';
+    const brandsKey = Array.isArray(req.user?.allowedBrands) ? req.user.allowedBrands.join(',') : 'all';
     const q = req.query || {};
     const queryStr = Object.keys(q).sort().map(k => `${k}=${q[k] ?? ''}`).join('&');
-    return `bi:${endpoint}:${tenantId}:${nfFlag}:${sellersKey}:${queryStr}`;
+    return `bi:${endpoint}:${tenantId}:${nfFlag}:${sellersKey}:${brandsKey}:${queryStr}`;
 }
 
 const getBiDateRange = async (req, tenantId) => {
@@ -75,7 +84,7 @@ router.get('/sales/executive-summary', async (req, res, next) => {
         const df = buildDeptoFilter(deptoId, 4, 'v');
         let nextParamIndex = 4 + df.params.length;
 
-        const vf = buildVendedorFilter(vendedorId, nextParamIndex, 'v');
+        const vf = buildVendedorFilter(vendedorId, nextParamIndex, 'v', req.user?.allowedSellers);
         nextParamIndex += vf.params.length;
 
         const cf = buildCidadeFilter(cidade, nextParamIndex, 'c');
@@ -94,7 +103,7 @@ router.get('/sales/executive-summary', async (req, res, next) => {
             let params = [tenantId, startStr, endStr];
             let nextIdx = 4;
 
-            const needsVendedorJoin = (vendedorId && vendedorId !== 'todas' && vendedorId !== 'all' && vendedorId !== 'TODOS');
+            const needsVendedorJoin = (vendedorId && vendedorId !== 'todas' && vendedorId !== 'all' && vendedorId !== 'TODOS') || Array.isArray(req.user?.allowedSellers);
             const needsCidadeJoin = (cidade && cidade !== 'todas' && cidade !== 'all' && cidade !== 'TODOS');
 
             const onlyNfDev = cfopUtil.isOnlyNfSalesActive();
@@ -114,7 +123,7 @@ router.get('/sales/executive-summary', async (req, res, next) => {
                 nextIdx += dfDev.params.length;
             }
             if (needsVendedorJoin) {
-                const vfDev = buildVendedorFilter(vendedorId, nextIdx, 'v2');
+                const vfDev = buildVendedorFilter(vendedorId, nextIdx, 'v2', req.user?.allowedSellers);
                 sql += vfDev.clause;
                 params.push(...vfDev.params);
                 nextIdx += vfDev.params.length;
@@ -488,7 +497,7 @@ router.get('/sales/commercial-kpis', async (req, res, next) => {
         const df = buildDeptoFilter(deptoId, 4, 'v');
         let nextParamIndex = 4 + df.params.length;
 
-        const vf = buildVendedorFilter(vendedorId, nextParamIndex, 'v');
+        const vf = buildVendedorFilter(vendedorId, nextParamIndex, 'v', req.user?.allowedSellers);
         nextParamIndex += vf.params.length;
 
         const cf = buildCidadeFilter(cidade, nextParamIndex, 'c');
@@ -501,6 +510,8 @@ router.get('/sales/commercial-kpis', async (req, res, next) => {
         nextParamIndex += mf.params.length;
 
         const salesFilter = cfopUtil.getSalesFilterClause('v');
+        const tipoFiltro = String(req.query.tipo || 'Venda - Devolucao').trim();
+        const incluirDevolucoes = tipoFiltro !== 'Somente Venda';
 
         const hasItemFilter = (grupo && grupo !== 'todas' && grupo !== 'all' && grupo !== 'TODOS') || 
                               (marca && marca !== 'todas' && marca !== 'all' && marca !== 'TODOS');
@@ -539,22 +550,46 @@ router.get('/sales/commercial-kpis', async (req, res, next) => {
               ${cf.clause}
         `;
 
-        // 2. Pedidos e Faturamento Total (Bruto)
+        // 2. Pedidos e Faturamento Total (com rateio proporcional de desconto do cabeçalho quando filtrado por grupo/marca)
         const salesQuery = hasItemFilter ? `
+            WITH vf AS MATERIALIZED (
+                SELECT v.id_firebird, v.tenant_id, v.valor_total, (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq
+                FROM dash_vendas v
+                ${cidadeJoin}
+                WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                  ${salesFilter}
+                  ${df.clause}
+                  ${vf.clause}
+                  ${cf.clause}
+            ),
+            itens_prorated AS (
+                SELECT
+                    vf.id_firebird,
+                    vi.categoria,
+                    vi.marca,
+                    p.categoria AS p_categoria,
+                    p.marca AS p_marca,
+                    CASE
+                        WHEN SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird) > 0 THEN
+                            vf.valor_liq * (
+                                (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) /
+                                SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird)
+                            )
+                        ELSE
+                            (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))
+                    END AS valor_rateado
+                FROM dash_vendas_itens vi
+                JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
+                WHERE vi.tenant_id = $1
+            )
             SELECT 
-                COUNT(DISTINCT v.id_firebird) as pedidos,
-                COALESCE(SUM((CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))), 0) as faturamento_total
-            FROM dash_vendas v
-            INNER JOIN dash_vendas_itens vi ON vi.venda_id_firebird = v.id_firebird AND vi.tenant_id = v.tenant_id
-            LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
-            ${cidadeJoin}
-            WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-              ${salesFilter}
-              ${df.clause}
-              ${vf.clause}
-              ${cf.clause}
-              ${gf.clause}
-              ${mf.clause}
+                COUNT(DISTINCT ip.id_firebird) as pedidos,
+                COALESCE(SUM(ip.valor_rateado), 0) as faturamento_total
+            FROM itens_prorated ip
+            WHERE 1=1
+              ${gf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.categoria\b/g, 'ip.p_categoria')}
+              ${mf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.marca\b/g, 'ip.p_marca')}
         ` : `
             SELECT 
                 COUNT(DISTINCT v.id_firebird) as pedidos,
@@ -650,7 +685,7 @@ router.get('/sales/commercial-kpis', async (req, res, next) => {
             let params = [tenantId, startStr, endStr];
             let nextIdx = 4;
 
-            const needsVendedorJoin = (vendedorId && vendedorId !== 'todas' && vendedorId !== 'all' && vendedorId !== 'TODOS');
+            const needsVendedorJoin = (vendedorId && vendedorId !== 'todas' && vendedorId !== 'all' && vendedorId !== 'TODOS') || Array.isArray(req.user?.allowedSellers);
             const needsCidadeJoin = (cidade && cidade !== 'todas' && cidade !== 'all' && cidade !== 'TODOS');
             const needsProdJoin = (grupo && grupo !== 'todas' && grupo !== 'all' && grupo !== 'TODOS') || 
                                   (marca && marca !== 'todas' && marca !== 'all' && marca !== 'TODOS');
@@ -675,7 +710,7 @@ router.get('/sales/commercial-kpis', async (req, res, next) => {
                 nextIdx += dfDev.params.length;
             }
             if (needsVendedorJoin) {
-                const vfDev = buildVendedorFilter(vendedorId, nextIdx, 'v2');
+                const vfDev = buildVendedorFilter(vendedorId, nextIdx, 'v2', req.user?.allowedSellers);
                 sql += vfDev.clause;
                 params.push(...vfDev.params);
                 nextIdx += vfDev.params.length;
@@ -773,8 +808,8 @@ router.get('/sales/commercial-kpis', async (req, res, next) => {
 
         const devolucoes = parseFloat(dev_rows[0].total);
 
-        // Faturamento Líquido
-        const totalFaturamento = parseFloat(pVendas[0].faturamento_total || 0) - devolucoes;
+        // Faturamento Líquido (ou Bruto se usuário selecionou explicitamente 'Somente Venda')
+        const totalFaturamento = parseFloat(pVendas[0].faturamento_total || 0) - (incluirDevolucoes ? devolucoes : 0);
 
         const top_sellers = vends.map((v, i) => {
             const colors = ['#10B981', '#3B82F6', '#F59E0B', '#EF4444', '#8B5CF6', '#EC4899', '#06B6D4', '#14B8A6'];
@@ -823,38 +858,66 @@ router.get('/sales/sellers', async (req, res, next) => {
         const { start, end } = await getBiDateRange(req, tenantId);
         const deptoId = req.query.depto_id;
         const df = buildDeptoFilter(deptoId, 4, 'v');
+        const vf = buildVendedorFilter(null, 4 + df.params.length, 'v', req.user?.allowedSellers);
+        const dfDev = buildDeptoFilter(deptoId, 4, 'v2');
+        const vfDev = buildVendedorFilter(null, 4 + dfDev.params.length, 'v2', req.user?.allowedSellers);
         
         const salesFilter = cfopUtil.getSalesFilterClause('v');
+        const startStr = toSafeSqlString(start);
+        const endStr = toSafeSqlString(end);
 
-        const { rows } = await db.query(`
-            SELECT 
-                vend.id_firebird as vendedor_id_firebird,
-                vend.nome as nome_vendedor, 
-                SUM(v.valor_total - COALESCE(v.valor_desconto, 0)) as faturamento, 
-                COUNT(DISTINCT v.id_firebird) as pedidos,
-                COALESCE(AVG(v.valor_total - COALESCE(v.valor_desconto, 0)), 0) as ticket_medio,
-                COALESCE(SUM(v.valor_total - COALESCE(v.valor_desconto, 0) - v.valor_custo), 0) as lucro,
-                MAX(COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda)) as ultima_venda
-            FROM dash_vendas v
-            JOIN dash_vendedores vend ON vend.id_firebird = v.vendedor_id_firebird AND vend.tenant_id = v.tenant_id
-            WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-              ${salesFilter}
-              ${df.clause}
-            GROUP BY vend.id_firebird, vend.nome
-            ORDER BY faturamento DESC
-        `, [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...df.params]);
+        const [{ rows }, { rows: devRows }] = await Promise.all([
+            db.query(`
+                SELECT 
+                    vend.id_firebird as vendedor_id_firebird,
+                    vend.nome as nome_vendedor, 
+                    SUM(v.valor_total - COALESCE(v.valor_desconto, 0)) as faturamento, 
+                    COUNT(DISTINCT v.id_firebird) as pedidos,
+                    COALESCE(SUM(v.valor_total - COALESCE(v.valor_desconto, 0) - v.valor_custo), 0) as lucro,
+                    MAX(COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda)) as ultima_venda
+                FROM dash_vendas v
+                JOIN dash_vendedores vend ON vend.id_firebird = v.vendedor_id_firebird AND vend.tenant_id = v.tenant_id
+                WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                  ${salesFilter}
+                  ${df.clause}
+                  ${vf.clause}
+                GROUP BY vend.id_firebird, vend.nome
+                ORDER BY faturamento DESC
+            `, [tenantId, startStr, endStr, ...df.params, ...vf.params]),
+            db.query(`
+                SELECT v2.vendedor_id_firebird, COALESCE(SUM(d.valor), 0) AS total_dev
+                FROM dash_devolucoes d
+                LEFT JOIN dash_vendas v2 ON v2.id_firebird = d.venda_id_firebird AND v2.tenant_id = d.tenant_id
+                WHERE d.tenant_id = $1 AND d.data_devolucao >= $2 AND d.data_devolucao <= $3
+                  ${dfDev.clause} ${vfDev.clause} ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+                GROUP BY v2.vendedor_id_firebird
+            `, [tenantId, startStr, endStr, ...dfDev.params, ...vfDev.params])
+        ]);
 
-        const mapped = rows.map(r => ({
-            vendedor_id: r.vendedor_id_firebird || 0,
-            nome_vendedor: r.nome_vendedor,
-            faturamento: parseFloat(r.faturamento),
-            pedidos: parseInt(r.pedidos, 10),
-            ticket_medio: parseFloat(r.ticket_medio),
-            margem_pct: parseFloat(r.faturamento) > 0 ? (parseFloat(r.lucro) / parseFloat(r.faturamento)) * 100 : 0,
-            meta_pct: 100, // Mock for now
-            status: 'Ativo',
-            ultima_venda: r.ultima_venda
-        }));
+        const devMap = new Map();
+        for (const d of devRows) {
+            if (d.vendedor_id_firebird != null) {
+                devMap.set(Number(d.vendedor_id_firebird), parseFloat(d.total_dev || 0));
+            }
+        }
+
+        const mapped = rows.map(r => {
+            const devVal = devMap.get(Number(r.vendedor_id_firebird)) || 0;
+            const fatLiq = parseFloat(r.faturamento || 0) - devVal;
+            const pedidos = parseInt(r.pedidos, 10) || 0;
+            const lucroLiq = parseFloat(r.lucro || 0) - devVal;
+            return {
+                vendedor_id: r.vendedor_id_firebird || 0,
+                nome_vendedor: r.nome_vendedor,
+                faturamento: Math.round(fatLiq * 100) / 100,
+                pedidos,
+                ticket_medio: pedidos > 0 ? fatLiq / pedidos : 0,
+                margem_pct: fatLiq > 0 ? (lucroLiq / fatLiq) * 100 : 0,
+                meta_pct: 0,
+                status: 'Ativo',
+                ultima_venda: r.ultima_venda
+            };
+        }).sort((a, b) => b.faturamento - a.faturamento);
 
         res.json({ data: mapped });
     } catch (err) { next(err); }
@@ -1416,6 +1479,7 @@ router.get('/customer/analytics', async (req, res, next) => {
         const { start, end } = await getBiDateRange(req, tenantId);
         const deptoId = req.query.depto_id;
         const df = buildDeptoFilter(deptoId, 4, 'v');
+        const vf = buildVendedorFilter(req.query.vendedor_id, 4 + df.params.length, 'v', req.user?.allowedSellers);
         
         const salesFilter = cfopUtil.getSalesFilterClause('v');
 
@@ -1427,7 +1491,8 @@ router.get('/customer/analytics', async (req, res, next) => {
                 WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
                   ${salesFilter}
                   ${df.clause}
-            `, [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...df.params]),
+                  ${vf.clause}
+            `, [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...df.params, ...vf.params]),
 
             // 2. Total e novos clientes
             db.query(`
@@ -1451,9 +1516,9 @@ router.get('/customer/analytics', async (req, res, next) => {
                     FROM dash_vendas v
                     WHERE v.tenant_id = $1
                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                      AND COALESCE(v.processo, 1) != 9
-                      AND TRIM(v.status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
+                      ${salesFilter}
                       ${df.clause}
+                      ${vf.clause}
                     GROUP BY v.cliente_id_firebird
                     HAVING MAX(COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda)) < $2
                 )
@@ -1465,7 +1530,7 @@ router.get('/customer/analytics', async (req, res, next) => {
                   AND EXISTS (SELECT 1 FROM dash_financeiro fx WHERE fx.cliente_id_firebird = c.id_firebird AND fx.tenant_id = c.tenant_id)
                 ORDER BY vc.ultima_compra DESC, vc.ltv DESC
                 LIMIT 50
-            `, [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...df.params])
+            `, [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...df.params, ...vf.params])
         ]);
 
         const total_clientes = parseInt(tot[0].totais || 0);
@@ -2218,7 +2283,7 @@ router.get('/comparative/summary', async (req, res, next) => {
         const df = buildDeptoFilter(deptoId, 4, 'v');
         let nextParamIndex = 4 + df.params.length;
 
-        const vf = buildVendedorFilter(vendedorId, nextParamIndex, 'v');
+        const vf = buildVendedorFilter(vendedorId, nextParamIndex, 'v', req.user?.allowedSellers);
         nextParamIndex += vf.params.length;
 
         const cf = buildCidadeFilter(cidade, nextParamIndex, 'c');
@@ -2228,6 +2293,44 @@ router.get('/comparative/summary', async (req, res, next) => {
         const cidadeJoin = needsCidadeJoin ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : '';
 
         const baseParams = [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...df.params, ...vf.params, ...cf.params];
+
+        // Devoluções consolidadas por dimensão para paridade 100% com Visão Estratégica
+        const dfDev = buildDeptoFilter(deptoId, 4, 'v2');
+        let devIdx = 4 + dfDev.params.length;
+        const vfDev = buildVendedorFilter(vendedorId, devIdx, 'v2', req.user?.allowedSellers);
+        devIdx += vfDev.params.length;
+        const cfDev = buildCidadeFilter(cidade, devIdx, 'c2');
+        const devParams = [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...dfDev.params, ...vfDev.params, ...cfDev.params];
+
+        const devConsolidatedQuery = `
+            WITH dev_base AS MATERIALIZED (
+                SELECT
+                    d.valor,
+                    v2.vendedor_id_firebird,
+                    COALESCE(NULLIF(TRIM(vend.nome), ''), 'Vendedor ' || COALESCE(v2.vendedor_id_firebird::text, '?')) AS vend_nome,
+                    COALESCE(NULLIF(UPPER(TRIM(c2.cidade)), ''), 'NÃO INFORMADA') AS cid_nome,
+                    NULLIF(TRIM(p2.marca), '') AS marca_nome,
+                    NULLIF(TRIM(p2.categoria), '') AS grupo_nome
+                FROM dash_devolucoes d
+                LEFT JOIN dash_vendas v2 ON v2.id_firebird = d.venda_id_firebird AND v2.tenant_id = d.tenant_id
+                LEFT JOIN dash_vendedores vend ON vend.id_firebird = v2.vendedor_id_firebird AND vend.tenant_id = d.tenant_id
+                LEFT JOIN dash_clientes c2 ON c2.id_firebird = v2.cliente_id_firebird AND c2.tenant_id = d.tenant_id
+                LEFT JOIN dash_produtos p2 ON p2.id_firebird = d.produto_id_firebird AND p2.tenant_id = d.tenant_id
+                WHERE d.tenant_id = $1
+                  AND d.data_devolucao >= $2
+                  AND d.data_devolucao <= $3
+                  ${dfDev.clause}
+                  ${vfDev.clause}
+                  ${cfDev.clause}
+                  ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+            )
+            SELECT
+                COALESCE((SELECT SUM(valor) FROM dev_base), 0) AS total_dev,
+                COALESCE((SELECT json_agg(t) FROM (SELECT vend_nome AS nome, SUM(valor) AS dev FROM dev_base GROUP BY 1) t), '[]'::json) AS dev_vends,
+                COALESCE((SELECT json_agg(t) FROM (SELECT cid_nome AS nome, SUM(valor) AS dev FROM dev_base GROUP BY 1) t), '[]'::json) AS dev_cids,
+                COALESCE((SELECT json_agg(t) FROM (SELECT UPPER(marca_nome) AS nome, SUM(valor) AS dev FROM dev_base WHERE marca_nome IS NOT NULL GROUP BY 1) t), '[]'::json) AS dev_marcas,
+                COALESCE((SELECT json_agg(t) FROM (SELECT UPPER(grupo_nome) AS nome, SUM(valor) AS dev FROM dev_base WHERE grupo_nome IS NOT NULL GROUP BY 1) t), '[]'::json) AS dev_grupos
+        `;
 
         const colors = ['#0EA5E9', '#10B981', '#3B82F6', '#14B8A6', '#06B6D4', '#22C55E', '#84CC16', '#F59E0B', '#EAB308', '#F97316', '#EF4444', '#F43F5E', '#F472B6'];
 
@@ -2319,10 +2422,10 @@ router.get('/comparative/summary', async (req, res, next) => {
                 COALESCE((SELECT json_agg(cid_agg) FROM cid_agg), '[]'::json) AS cids_rows
         `;
 
-        // Query 2: Marcas + Grupos em uma única leitura materializada de dash_vendas_itens
+        // Query 2: Marcas + Grupos com rateio proporcional de desconto do cabeçalho
         const itemsGroupQuery = `
             WITH vf AS MATERIALIZED (
-                SELECT v.id_firebird, v.tenant_id, v.valor_total
+                SELECT v.id_firebird, v.tenant_id, v.valor_total, (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq
                 FROM dash_vendas v
                 ${cidadeJoin}
                 WHERE v.tenant_id = $1 
@@ -2337,8 +2440,15 @@ router.get('/comparative/summary', async (req, res, next) => {
                 SELECT 
                     COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), '')) AS marca_nome,
                     COALESCE(NULLIF(TRIM(vi.categoria), ''), NULLIF(TRIM(p.categoria), '')) AS grupo_nome,
-                    (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * 
-                    (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) AS venda_item,
+                    CASE
+                        WHEN SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird) > 0 THEN
+                            vf.valor_liq * (
+                                (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) /
+                                SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird)
+                            )
+                        ELSE
+                            (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))
+                    END AS venda_item,
                     (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) *
                     CASE 
                         WHEN COALESCE(vi.custo_unitario, 0) > 0 THEN vi.custo_unitario * vi.quantidade
@@ -2359,7 +2469,7 @@ router.get('/comparative/summary', async (req, res, next) => {
                 WHERE marca_nome IS NOT NULL
                 GROUP BY 1
                 ORDER BY vendas DESC
-                LIMIT 15
+                LIMIT 25
             ),
             grupos_agg AS (
                 SELECT 
@@ -2370,86 +2480,100 @@ router.get('/comparative/summary', async (req, res, next) => {
                 WHERE grupo_nome IS NOT NULL
                 GROUP BY 1
                 ORDER BY vendas DESC
-                LIMIT 15
+                LIMIT 25
             )
             SELECT 
                 COALESCE((SELECT json_agg(marcas_agg) FROM marcas_agg), '[]'::json) AS marcas_rows,
                 COALESCE((SELECT json_agg(grupos_agg) FROM grupos_agg), '[]'::json) AS grupos_rows
         `;
 
-        const [salesCostRes, itemsGroupRes] = await Promise.all([
+        const [salesCostRes, itemsGroupRes, devConsRes] = await Promise.all([
             db.query(salesCostQuery, baseParams),
-            db.query(itemsGroupQuery, baseParams)
+            db.query(itemsGroupQuery, baseParams),
+            db.query(devConsolidatedQuery, devParams)
         ]);
 
+        const devCons = devConsRes.rows[0] || {};
+        const totalDev = parseFloat(devCons.total_dev || 0);
+        const buildDevMap = (rowsList, upperKey = false) => {
+            const m = new Map();
+            for (const row of (rowsList || [])) {
+                if (!row?.nome) continue;
+                const key = upperKey ? String(row.nome).trim().toUpperCase() : String(row.nome).trim();
+                m.set(key, (m.get(key) || 0) + parseFloat(row.dev || 0));
+            }
+            return m;
+        };
+        const devVendMap = buildDevMap(devCons.dev_vends, false);
+        const devCidMap = buildDevMap(devCons.dev_cids, true);
+        const devMarcaMap = buildDevMap(devCons.dev_marcas, true);
+        const devGrupoMap = buildDevMap(devCons.dev_grupos, true);
+
         const ovRow = salesCostRes.rows[0]?.overview_row || {};
-        const faturamento = parseFloat(ovRow.faturamento || 0);
+        const faturamento = parseFloat(ovRow.faturamento || 0) - totalDev;
         const custo = parseFloat(ovRow.custo || 0);
         const lucro = faturamento - custo;
         const margem_pct = faturamento > 0 ? (lucro / faturamento) * 100 : 0;
 
         const marcas = itemsGroupRes.rows[0]?.marcas_rows || [];
-        const marcaData = marcas.map((m, i) => {
-            const m_vendas = parseFloat(m.vendas || 0);
+        const marcaData = marcas.map((m) => {
+            const devM = devMarcaMap.get(String(m.nome || '').trim().toUpperCase()) || 0;
+            const m_vendas = parseFloat(m.vendas || 0) - devM;
             const m_custo = parseFloat(m.custo || 0);
             const m_lucro = m_vendas - m_custo;
             return {
-                rank: i + 1,
                 name: m.nome,
                 vendas: m_vendas,
                 custo: m_custo,
                 lucro: m_lucro,
-                luc_pct: m_vendas > 0 ? (m_lucro / m_vendas) * 100 : 0,
-                color: colors[i % colors.length]
+                luc_pct: m_vendas > 0 ? (m_lucro / m_vendas) * 100 : 0
             };
-        });
+        }).sort((a, b) => b.vendas - a.vendas).slice(0, 15).map((m, i) => ({ ...m, rank: i + 1, color: colors[i % colors.length] }));
 
         const grupos = itemsGroupRes.rows[0]?.grupos_rows || [];
-        const grupoData = grupos.map((g, i) => {
-            const g_vendas = parseFloat(g.vendas || 0);
+        const grupoData = grupos.map((g) => {
+            const devG = devGrupoMap.get(String(g.nome || '').trim().toUpperCase()) || 0;
+            const g_vendas = parseFloat(g.vendas || 0) - devG;
             const g_custo = parseFloat(g.custo || 0);
             const g_lucro = g_vendas - g_custo;
             return {
-                rank: i + 1,
                 name: g.nome,
                 vendas: g_vendas,
                 custo: g_custo,
                 lucro: g_lucro,
                 luc_pct: g_vendas > 0 ? (g_lucro / g_vendas) * 100 : 0
             };
-        });
+        }).sort((a, b) => b.vendas - a.vendas).slice(0, 15).map((g, i) => ({ ...g, rank: i + 1 }));
 
         const vends = salesCostRes.rows[0]?.vends_rows || [];
-        const vendedorData = vends.map((vd, i) => {
-            const vd_vendas = parseFloat(vd.vendas || 0);
+        const vendedorData = vends.map((vd) => {
+            const devV = devVendMap.get(String(vd.nome || '').trim()) || 0;
+            const vd_vendas = parseFloat(vd.vendas || 0) - devV;
             const vd_custo = parseFloat(vd.custo || 0);
             const vd_lucro = vd_vendas - vd_custo;
             return {
-                rank: i + 1,
                 name: vd.nome,
                 vendas: vd_vendas,
                 custo: vd_custo,
                 lucro: vd_lucro,
-                luc_pct: vd_vendas > 0 ? (vd_lucro / vd_vendas) * 100 : 0,
-                color: colors[i % colors.length]
+                luc_pct: vd_vendas > 0 ? (vd_lucro / vd_vendas) * 100 : 0
             };
-        });
+        }).sort((a, b) => b.vendas - a.vendas).map((vd, i) => ({ ...vd, rank: i + 1, color: colors[i % colors.length] }));
 
         const cids = salesCostRes.rows[0]?.cids_rows || [];
-        const cidadeData = cids.map((cid, i) => {
-            const cid_vendas = parseFloat(cid.vendas || 0);
+        const cidadeData = cids.map((cid) => {
+            const devC = devCidMap.get(String(cid.nome || '').trim().toUpperCase()) || 0;
+            const cid_vendas = parseFloat(cid.vendas || 0) - devC;
             const cid_custo = parseFloat(cid.custo || 0);
             const cid_lucro = cid_vendas - cid_custo;
             return {
-                rank: i + 1,
                 name: cid.nome,
                 vendas: cid_vendas,
                 custo: cid_custo,
                 lucro: cid_lucro,
-                luc_pct: cid_vendas > 0 ? (cid_lucro / cid_vendas) * 100 : 0,
-                color: colors[i % colors.length]
+                luc_pct: cid_vendas > 0 ? (cid_lucro / cid_vendas) * 100 : 0
             };
-        });
+        }).sort((a, b) => b.vendas - a.vendas).map((cid, i) => ({ ...cid, rank: i + 1, color: colors[i % colors.length] }));
 
         const payload = {
             overview: {
@@ -2472,26 +2596,1269 @@ router.get('/comparative/summary', async (req, res, next) => {
 // MÓDULO: METAS E FORNECEDORES
 // ==========================================
 
+/**
+ * Helper: resolve vendedor_id seja numérico ou nome de vendedor (evita 0 silencioso se o front enviar nome).
+ */
+async function resolveSellerIdParam(tenantId, rawVendedor) {
+    if (!rawVendedor || rawVendedor === 'todas' || rawVendedor === 'all' || rawVendedor === 'TODOS' || rawVendedor === 'undefined' || rawVendedor === 'null') {
+        return null;
+    }
+    const trimmed = String(rawVendedor).trim();
+    if (/^\d+$/.test(trimmed)) {
+        return parseInt(trimmed, 10);
+    }
+    const { rows } = await db.query(
+        `SELECT id_firebird FROM dash_vendedores WHERE tenant_id = $1 AND UPPER(TRIM(nome)) = UPPER(TRIM($2)) LIMIT 1`,
+        [tenantId, trimmed]
+    );
+    return rows.length > 0 ? Number(rows[0].id_firebird) : -1;
+}
+
 router.get('/goals/summary', async (req, res, next) => {
     try {
-        res.json({
-            meta_geral: {
-                meta_total: 500000.00,
-                realizado: 345000.00,
-                atingimento_pct: 69.0,
-                diferenca: -155000.00,
-                projecao: 480000.00,
-                projecao_atingimento_pct: 96.0,
-                dias_uteis: 22,
-                media_diaria: 15681.82,
-                meta_diaria: 22727.27,
-                dias_restantes: 5
-            },
-            metas_por_vendedor: [],
-            metas_por_marca: [],
-            metas_por_grupo: []
+        const tenantId = req.tenant.id;
+        const allowedSellers = req.user?.allowedSellers ?? null;
+        const allowedBrands = req.user?.allowedBrands ?? null;
+
+        const rawVendedor = req.query.vendedor_id;
+        const resolvedSellerId = await resolveSellerIdParam(tenantId, rawVendedor);
+
+        // Fail-closed RLS: vendedor solicitando outro vendedor_id recebe HTTP 403 imediatamente
+        if (Array.isArray(allowedSellers)) {
+            if (resolvedSellerId !== null && !allowedSellers.map(Number).includes(Number(resolvedSellerId))) {
+                return res.status(403).json({
+                    error: 'Acesso negado: você não tem permissão para consultar metas de outro vendedor (RLS).',
+                    code: 'FORBIDDEN_RLS_SELLER',
+                });
+            }
+        }
+
+        const cacheKey = buildBiCacheKey('goals-summary', req);
+        const cached = getCache(cacheKey);
+        if (cached) return res.json(cached);
+
+        const { start, end } = await getBiDateRange(req, tenantId);
+        const store = db.dbContext.getStore();
+        const tzOffset = store ? store.tzOffset : -180;
+        const anchorDate = new Date(Date.now() + (tzOffset * 60 * 1000));
+
+        const deptoId = req.query.depto_id;
+        const cidade = req.query.cidade;
+        let marca = req.query.marca;
+        if (!marca || marca === 'todas' || marca === 'all' || marca === 'TODOS' || marca === 'undefined' || marca === 'null') {
+            marca = null;
+        }
+
+        const regras = await getRegrasMarcasMetas(tenantId);
+        const brandLookup = await buildTenantBrandLookup(tenantId);
+
+        const startStr = toSafeSqlString(start);
+        const endStr = toSafeSqlString(end);
+        const salesFilter = cfopUtil.getSalesFilterClause('v');
+
+        const df = buildDeptoFilter(deptoId, 4, 'v');
+        let nextIdx = 4 + df.params.length;
+
+        const sellerIdForFilter = resolvedSellerId !== null ? String(resolvedSellerId) : null;
+        const vf = buildVendedorFilter(sellerIdForFilter, nextIdx, 'v', allowedSellers);
+        nextIdx += vf.params.length;
+
+        const cf = buildCidadeFilter(cidade, nextIdx, 'c');
+        nextIdx += cf.params.length;
+
+        const needsCidadeJoin = Boolean(cidade && cidade !== 'todas' && cidade !== 'all' && cidade !== 'TODOS');
+        const cidadeJoin = needsCidadeJoin
+            ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id'
+            : '';
+
+        const baseParams = [tenantId, startStr, endStr, ...df.params, ...vf.params, ...cf.params];
+
+        // Resolve filtro de marcas (filtro explícito marca e/ou RLS allowedBrands)
+        let effectiveBrandNorms = null;
+        let effectiveBrandIds = null;
+        if (Array.isArray(allowedBrands)) {
+            const norms = new Set();
+            const ids = new Set();
+            for (const bId of allowedBrands) {
+                const grp = brandLookup.byId.get(Number(bId));
+                if (grp) {
+                    norms.add(grp.normalized);
+                    grp.ids.forEach(id => ids.add(id));
+                } else {
+                    ids.add(Number(bId));
+                }
+            }
+            effectiveBrandNorms = Array.from(norms);
+            effectiveBrandIds = Array.from(ids);
+        }
+        if (marca) {
+            const norm = normalizeBrandKey(marca);
+            const grp = brandLookup.byNorm.get(norm);
+            const matchedIds = grp ? grp.ids : [];
+            if (effectiveBrandNorms !== null) {
+                effectiveBrandNorms = effectiveBrandNorms.includes(norm) ? [norm] : [];
+                const allowSet = new Set(effectiveBrandIds || []);
+                effectiveBrandIds = matchedIds.filter(id => allowSet.has(id));
+            } else {
+                effectiveBrandNorms = [norm];
+                effectiveBrandIds = matchedIds;
+            }
+        }
+        const hasBrandScope = effectiveBrandNorms !== null;
+
+        // 1. Meta Total Global (Hierarquia Seção 2.3)
+        const metaTotal = await resolvePeriodMetaTotal(tenantId, {
+            startDate: start,
+            endDate: end,
+            deptoId,
+            vendedorId: resolvedSellerId,
+            marca,
+            allowedSellers,
+            allowedBrands,
+            metric: 'faturamento',
         });
-    } catch (err) { next(err); }
+
+        const { months } = getCoveredMonths(start, end);
+        const monthKeys = months.map(m => `${m.year}-${String(m.month).padStart(2, '0')}`);
+
+        // 2. Realizado Global (100% paridade com Visão Estratégica /estatisticas/overview)
+        let realizadoGlobal = 0;
+        let qtdItensGlobal = 0;
+
+        if (!hasBrandScope) {
+            // Sem filtro de marca: usa exatamente o mesmo SQL da Visão Estratégica (R$ 0,00 de diferença!)
+            const devParams = [tenantId, startStr, endStr];
+            let devNextIdx = 4;
+            let devWhereExtra = '';
+            if (df.clause) {
+                const dfDev = buildDeptoFilter(deptoId, devNextIdx, 'v2');
+                devWhereExtra += dfDev.clause;
+                devParams.push(...dfDev.params);
+                devNextIdx += dfDev.params.length;
+            }
+            if (vf.clause) {
+                const vfDev = buildVendedorFilter(sellerIdForFilter, devNextIdx, 'v2', allowedSellers);
+                devWhereExtra += vfDev.clause;
+                devParams.push(...vfDev.params);
+                devNextIdx += vfDev.params.length;
+            }
+            if (cf.clause) {
+                const cfDev = buildCidadeFilter(cidade, devNextIdx, 'c2');
+                devWhereExtra += cfDev.clause;
+                devParams.push(...cfDev.params);
+                devNextIdx += cfDev.params.length;
+            }
+            const devCidadeJoin = needsCidadeJoin
+                ? 'LEFT JOIN dash_clientes c2 ON c2.id_firebird = v2.cliente_id_firebird AND c2.tenant_id = v2.tenant_id'
+                : '';
+
+            const [salesTotRes, devTotRes] = await Promise.all([
+                db.query(
+                    `WITH vf AS MATERIALIZED (
+                        SELECT v.id_firebird, v.tenant_id, v.valor_total, v.valor_desconto
+                        FROM dash_vendas v
+                        ${cidadeJoin}
+                        WHERE v.tenant_id = $1
+                          AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                          AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                          ${salesFilter}
+                          ${df.clause}
+                          ${vf.clause}
+                          ${cf.clause}
+                    )
+                    SELECT
+                        COALESCE((SELECT SUM(vf.valor_total - COALESCE(vf.valor_desconto, 0)) FROM vf), 0)::numeric(15,2) AS faturamento,
+                        COALESCE((
+                            SELECT SUM(vi.quantidade * (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END))
+                            FROM dash_vendas_itens vi
+                            JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                            WHERE vi.tenant_id = $1
+                        ), 0)::numeric(15,3) AS qtd_itens`,
+                    baseParams
+                ),
+                regras.deduzir_devolucoes_meta
+                    ? db.query(
+                        `SELECT COALESCE(SUM(d.valor), 0)::numeric(15,2) AS total
+                         FROM dash_devolucoes d
+                         LEFT JOIN dash_vendas v2 ON v2.id_firebird = d.venda_id_firebird AND v2.tenant_id = d.tenant_id
+                         ${devCidadeJoin}
+                         WHERE d.tenant_id = $1
+                           AND d.data_devolucao >= $2
+                           AND d.data_devolucao <= $3
+                           ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+                           ${devWhereExtra}`,
+                        devParams
+                    )
+                    : Promise.resolve({ rows: [{ total: 0 }] }),
+            ]);
+
+            realizadoGlobal = parseFloat(salesTotRes.rows[0]?.faturamento || 0) - parseFloat(devTotRes.rows[0]?.total || 0);
+            qtdItensGlobal = parseFloat(salesTotRes.rows[0]?.qtd_itens || 0);
+        } else if (effectiveBrandNorms.length > 0 || (effectiveBrandIds && effectiveBrandIds.length > 0)) {
+            // Com filtro de marca / RLS Promotora: rateio proporcional exato do líquido da nota por item
+            const brandParams = [...baseParams, effectiveBrandNorms, effectiveBrandIds || []];
+            const normIdx = baseParams.length + 1;
+            const idsIdx = baseParams.length + 2;
+
+            const devParams = [tenantId, startStr, endStr];
+            let devNextIdx = 4;
+            let devWhereExtra = '';
+            if (df.clause) {
+                const dfDev = buildDeptoFilter(deptoId, devNextIdx, 'v2');
+                devWhereExtra += dfDev.clause;
+                devParams.push(...dfDev.params);
+                devNextIdx += dfDev.params.length;
+            }
+            if (vf.clause) {
+                const vfDev = buildVendedorFilter(sellerIdForFilter, devNextIdx, 'v2', allowedSellers);
+                devWhereExtra += vfDev.clause;
+                devParams.push(...vfDev.params);
+                devNextIdx += vfDev.params.length;
+            }
+            if (cf.clause) {
+                const cfDev = buildCidadeFilter(cidade, devNextIdx, 'c2');
+                devWhereExtra += cfDev.clause;
+                devParams.push(...cfDev.params);
+                devNextIdx += cfDev.params.length;
+            }
+            const devNormIdx = devParams.length + 1;
+            const devIdsIdx = devParams.length + 2;
+            devParams.push(effectiveBrandNorms, effectiveBrandIds || []);
+            const devCidadeJoin = needsCidadeJoin
+                ? 'LEFT JOIN dash_clientes c2 ON c2.id_firebird = v2.cliente_id_firebird AND c2.tenant_id = v2.tenant_id'
+                : '';
+
+            const [brandSalesRes, brandDevRes] = await Promise.all([
+                db.query(
+                    `WITH vf AS MATERIALIZED (
+                        SELECT
+                            v.id_firebird,
+                            v.tenant_id,
+                            (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liquido_nota,
+                            CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END AS sinal_nota
+                        FROM dash_vendas v
+                        ${cidadeJoin}
+                        WHERE v.tenant_id = $1
+                          AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                          AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                          ${salesFilter}
+                          ${df.clause}
+                          ${vf.clause}
+                          ${cf.clause}
+                    ),
+                    itens_tot AS (
+                        SELECT vi.venda_id_firebird, SUM(ABS(COALESCE(vi.valor_total, 0))) AS soma_itens
+                        FROM dash_vendas_itens vi
+                        JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                        WHERE vi.tenant_id = $1
+                        GROUP BY vi.venda_id_firebird
+                    )
+                    SELECT
+                        COALESCE(SUM(
+                            CASE WHEN COALESCE(it.soma_itens, 0) > 0
+                                THEN (ABS(COALESCE(vi.valor_total, 0)) / it.soma_itens) * vf.valor_liquido_nota
+                                ELSE COALESCE(vi.valor_total, 0) * vf.sinal_nota
+                            END
+                        ), 0)::numeric(15,2) AS faturamento,
+                        COALESCE(SUM(vi.quantidade * vf.sinal_nota), 0)::numeric(15,3) AS qtd_itens
+                    FROM dash_vendas_itens vi
+                    JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                    LEFT JOIN itens_tot it ON it.venda_id_firebird = vi.venda_id_firebird
+                    LEFT JOIN dash_produtos p ON p.tenant_id = vi.tenant_id AND p.id_firebird = vi.produto_id_firebird
+                    LEFT JOIN dash_marcas m ON m.tenant_id = p.tenant_id AND m.id_firebird = p.marca_id
+                    WHERE vi.tenant_id = $1
+                      AND (
+                          p.marca_id = ANY($${idsIdx}::int[])
+                          OR ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''))`)} = ANY($${normIdx}::text[])
+                      )`,
+                    brandParams
+                ),
+                regras.deduzir_devolucoes_meta
+                    ? db.query(
+                        `SELECT COALESCE(SUM(d.valor), 0)::numeric(15,2) AS total
+                         FROM dash_devolucoes d
+                         LEFT JOIN dash_vendas v2 ON v2.id_firebird = d.venda_id_firebird AND v2.tenant_id = d.tenant_id
+                         ${devCidadeJoin}
+                         LEFT JOIN dash_produtos p ON p.tenant_id = d.tenant_id AND p.id_firebird = d.produto_id_firebird
+                         LEFT JOIN dash_marcas m ON m.tenant_id = p.tenant_id AND m.id_firebird = p.marca_id
+                         WHERE d.tenant_id = $1
+                           AND d.data_devolucao >= $2
+                           AND d.data_devolucao <= $3
+                           ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+                           ${devWhereExtra}
+                           AND (
+                               p.marca_id = ANY($${devIdsIdx}::int[])
+                               OR ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''))`)} = ANY($${devNormIdx}::text[])
+                           )`,
+                        devParams
+                    )
+                    : Promise.resolve({ rows: [{ total: 0 }] }),
+            ]);
+
+            realizadoGlobal = parseFloat(brandSalesRes.rows[0]?.faturamento || 0) - parseFloat(brandDevRes.rows[0]?.total || 0);
+            qtdItensGlobal = parseFloat(brandSalesRes.rows[0]?.qtd_itens || 0);
+        }
+
+        // 3. Quebra por Vendedor (metas_por_vendedor) e por Marca (metas_por_marca) em paralelo
+        const biz = calculateBusinessDays(start, end, anchorDate);
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const round1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
+
+        // Query Metas por Vendedor no período
+        const sellerGoalsParams = [tenantId, monthKeys];
+        let sellerGoalsExtra = '';
+        if (resolvedSellerId !== null) {
+            sellerGoalsParams.push(resolvedSellerId);
+            sellerGoalsExtra += ` AND m.referencia_id = $${sellerGoalsParams.length}`;
+        } else if (Array.isArray(allowedSellers)) {
+            sellerGoalsParams.push(allowedSellers.map(Number).filter(Number.isFinite));
+            sellerGoalsExtra += ` AND m.referencia_id = ANY($${sellerGoalsParams.length}::int[])`;
+        }
+
+        const sellerGoalsSql = hasBrandScope
+            ? `SELECT
+                    m.referencia_id AS vendedor_id,
+                    COALESCE(NULLIF(TRIM(vend.nome), ''), 'Vendedor #' || m.referencia_id) AS nome,
+                    COALESCE(SUM(mvm.valor_meta), 0)::numeric(15,2) AS meta
+               FROM dash_metas_dashboard m
+               JOIN dash_metas_vendedor_marca mvm
+                 ON mvm.tenant_id = m.tenant_id AND mvm.meta_vendedor_id = m.id
+                AND (LPAD(mvm.ano::text, 4, '0') || '-' || LPAD(mvm.mes::text, 2, '0')) = ANY($2::text[])
+               LEFT JOIN dash_vendedores vend ON vend.tenant_id = m.tenant_id AND vend.id_firebird = m.referencia_id
+               WHERE m.tenant_id = $1
+                 AND m.tipo IN ('vendedor_fat', 'vendedor')
+                 AND mvm.marca_id = ANY($${sellerGoalsParams.length + 1}::int[])
+                 ${sellerGoalsExtra}
+               GROUP BY m.referencia_id, vend.nome`
+            : `SELECT
+                    sub.vendedor_id,
+                    COALESCE(NULLIF(TRIM(vend.nome), ''), 'Vendedor #' || sub.vendedor_id) AS nome,
+                    COALESCE(SUM(sub.meta_efetiva), 0)::numeric(15,2) AS meta
+               FROM (
+                   SELECT
+                       m.referencia_id AS vendedor_id,
+                       TO_CHAR(m.data_referencia AT TIME ZONE 'UTC', 'YYYY-MM') AS ym,
+                       CASE WHEN MAX(m.valor_meta) > 0 THEN MAX(m.valor_meta) ELSE COALESCE(SUM(mvm.valor_meta), 0) END AS meta_efetiva
+                   FROM dash_metas_dashboard m
+                   LEFT JOIN dash_metas_vendedor_marca mvm
+                     ON mvm.tenant_id = m.tenant_id AND mvm.meta_vendedor_id = m.id
+                    AND mvm.ano = EXTRACT(YEAR FROM m.data_referencia AT TIME ZONE 'UTC')::int
+                    AND mvm.mes = EXTRACT(MONTH FROM m.data_referencia AT TIME ZONE 'UTC')::int
+                   WHERE m.tenant_id = $1
+                     AND m.tipo IN ('vendedor_fat', 'vendedor')
+                     AND TO_CHAR(m.data_referencia AT TIME ZONE 'UTC', 'YYYY-MM') = ANY($2::text[])
+                     ${sellerGoalsExtra}
+                   GROUP BY m.referencia_id, ym
+               ) sub
+               LEFT JOIN dash_vendedores vend ON vend.tenant_id = $1 AND vend.id_firebird = sub.vendedor_id
+               GROUP BY sub.vendedor_id, vend.nome`;
+
+        const finalSellerGoalsParams = hasBrandScope
+            ? [...sellerGoalsParams, effectiveBrandIds || []]
+            : sellerGoalsParams;
+
+        // Query Realizado por Vendedor e por Marca (com rateio proporcional exato)
+        const devSellerParams = [tenantId, startStr, endStr];
+        let devSIdx = 4;
+        let devSExtra = '';
+        if (df.clause) {
+            const d1 = buildDeptoFilter(deptoId, devSIdx, 'v2');
+            devSExtra += d1.clause; devSellerParams.push(...d1.params); devSIdx += d1.params.length;
+        }
+        if (vf.clause) {
+            const v1 = buildVendedorFilter(sellerIdForFilter, devSIdx, 'v2', allowedSellers);
+            devSExtra += v1.clause; devSellerParams.push(...v1.params); devSIdx += v1.params.length;
+        }
+        if (cf.clause) {
+            const c1 = buildCidadeFilter(cidade, devSIdx, 'c2');
+            devSExtra += c1.clause; devSellerParams.push(...c1.params); devSIdx += c1.params.length;
+        }
+        const devSCidadeJoin = needsCidadeJoin
+            ? 'LEFT JOIN dash_clientes c2 ON c2.id_firebird = v2.cliente_id_firebird AND c2.tenant_id = v2.tenant_id'
+            : '';
+
+        const [
+            sellerGoalsRes,
+            sellerSalesRes,
+            sellerDevsRes,
+            brandGoalsRes,
+            brandSalesBreakdownRes,
+            brandDevsBreakdownRes,
+        ] = await Promise.all([
+            db.query(sellerGoalsSql, finalSellerGoalsParams),
+            !hasBrandScope
+                ? db.query(
+                    `SELECT
+                        v.vendedor_id_firebird AS vendedor_id,
+                        COALESCE(NULLIF(TRIM(vend.nome), ''), 'Vendedor #' || COALESCE(v.vendedor_id_firebird::text, '?')) AS nome,
+                        COALESCE(SUM(v.valor_total - COALESCE(v.valor_desconto, 0)), 0)::numeric(15,2) AS realizado
+                     FROM dash_vendas v
+                     ${cidadeJoin}
+                     LEFT JOIN dash_vendedores vend ON vend.tenant_id = v.tenant_id AND vend.id_firebird = v.vendedor_id_firebird
+                     WHERE v.tenant_id = $1
+                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                       ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
+                     GROUP BY v.vendedor_id_firebird, vend.nome`,
+                    baseParams
+                )
+                : db.query(
+                    `WITH vf AS MATERIALIZED (
+                        SELECT v.id_firebird, v.tenant_id, v.vendedor_id_firebird,
+                               (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liquido_nota,
+                               CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END AS sinal_nota
+                        FROM dash_vendas v
+                        ${cidadeJoin}
+                        WHERE v.tenant_id = $1
+                          AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                          AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                          ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
+                    ),
+                    itens_tot AS (
+                        SELECT vi.venda_id_firebird, SUM(ABS(COALESCE(vi.valor_total, 0))) AS soma_itens
+                        FROM dash_vendas_itens vi
+                        JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                        WHERE vi.tenant_id = $1
+                        GROUP BY vi.venda_id_firebird
+                    )
+                    SELECT
+                        vf.vendedor_id_firebird AS vendedor_id,
+                        COALESCE(NULLIF(TRIM(vend.nome), ''), 'Vendedor #' || COALESCE(vf.vendedor_id_firebird::text, '?')) AS nome,
+                        COALESCE(SUM(
+                            CASE WHEN COALESCE(it.soma_itens, 0) > 0
+                                THEN (ABS(COALESCE(vi.valor_total, 0)) / it.soma_itens) * vf.valor_liquido_nota
+                                ELSE COALESCE(vi.valor_total, 0) * vf.sinal_nota
+                            END
+                        ), 0)::numeric(15,2) AS realizado
+                    FROM dash_vendas_itens vi
+                    JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                    LEFT JOIN itens_tot it ON it.venda_id_firebird = vi.venda_id_firebird
+                    LEFT JOIN dash_vendedores vend ON vend.tenant_id = vf.tenant_id AND vend.id_firebird = vf.vendedor_id_firebird
+                    LEFT JOIN dash_produtos p ON p.tenant_id = vi.tenant_id AND p.id_firebird = vi.produto_id_firebird
+                    LEFT JOIN dash_marcas m ON m.tenant_id = p.tenant_id AND m.id_firebird = p.marca_id
+                    WHERE vi.tenant_id = $1
+                      AND (
+                          p.marca_id = ANY($${baseParams.length + 2}::int[])
+                          OR ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''))`)} = ANY($${baseParams.length + 1}::text[])
+                      )
+                    GROUP BY vf.vendedor_id_firebird, vend.nome`,
+                    [...baseParams, effectiveBrandNorms || [], effectiveBrandIds || []]
+                ),
+            regras.deduzir_devolucoes_meta
+                ? db.query(
+                    `SELECT
+                        v2.vendedor_id_firebird AS vendedor_id,
+                        COALESCE(SUM(d.valor), 0)::numeric(15,2) AS total_dev
+                     FROM dash_devolucoes d
+                     LEFT JOIN dash_vendas v2 ON v2.id_firebird = d.venda_id_firebird AND v2.tenant_id = d.tenant_id
+                     ${devSCidadeJoin}
+                     WHERE d.tenant_id = $1 AND d.data_devolucao >= $2 AND d.data_devolucao <= $3
+                       ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+                       ${devSExtra}
+                     GROUP BY v2.vendedor_id_firebird`,
+                    devSellerParams
+                )
+                : Promise.resolve({ rows: [] }),
+            // Metas por Marca (soma mvm filtrada por vendedores/marcas)
+            db.query(
+                `SELECT
+                    mvm.marca_id,
+                    COALESCE(SUM(mvm.valor_meta), 0)::numeric(15,2) AS meta
+                 FROM dash_metas_vendedor_marca mvm
+                 JOIN dash_metas_dashboard m ON m.tenant_id = mvm.tenant_id AND m.id = mvm.meta_vendedor_id
+                 WHERE mvm.tenant_id = $1
+                   AND m.tipo IN ('vendedor_fat', 'vendedor')
+                   AND (LPAD(mvm.ano::text, 4, '0') || '-' || LPAD(mvm.mes::text, 2, '0')) = ANY($2::text[])
+                   ${sellerGoalsExtra}
+                 GROUP BY mvm.marca_id`,
+                sellerGoalsParams
+            ),
+            // Realizado por Marca (rateio proporcional exato)
+            db.query(
+                `WITH vf AS MATERIALIZED (
+                    SELECT v.id_firebird, v.tenant_id,
+                           (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liquido_nota,
+                           CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END AS sinal_nota
+                    FROM dash_vendas v
+                    ${cidadeJoin}
+                    WHERE v.tenant_id = $1
+                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                      ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
+                ),
+                itens_tot AS (
+                    SELECT vi.venda_id_firebird, SUM(ABS(COALESCE(vi.valor_total, 0))) AS soma_itens
+                    FROM dash_vendas_itens vi
+                    JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                    WHERE vi.tenant_id = $1
+                    GROUP BY vi.venda_id_firebird
+                )
+                SELECT
+                    ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA')`)} AS marca_norm,
+                    MAX(COALESCE(NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA')) AS marca_label,
+                    COALESCE(SUM(
+                        CASE WHEN COALESCE(it.soma_itens, 0) > 0
+                            THEN (ABS(COALESCE(vi.valor_total, 0)) / it.soma_itens) * vf.valor_liquido_nota
+                            ELSE COALESCE(vi.valor_total, 0) * vf.sinal_nota
+                        END
+                    ), 0)::numeric(15,2) AS realizado
+                FROM dash_vendas_itens vi
+                JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                LEFT JOIN itens_tot it ON it.venda_id_firebird = vi.venda_id_firebird
+                LEFT JOIN dash_produtos p ON p.tenant_id = vi.tenant_id AND p.id_firebird = vi.produto_id_firebird
+                LEFT JOIN dash_marcas m ON m.tenant_id = p.tenant_id AND m.id_firebird = p.marca_id
+                WHERE vi.tenant_id = $1
+                GROUP BY 1`,
+                baseParams
+            ),
+            regras.deduzir_devolucoes_meta
+                ? db.query(
+                    `SELECT
+                        ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA')`)} AS marca_norm,
+                        COALESCE(SUM(d.valor), 0)::numeric(15,2) AS total_dev
+                     FROM dash_devolucoes d
+                     LEFT JOIN dash_vendas v2 ON v2.id_firebird = d.venda_id_firebird AND v2.tenant_id = d.tenant_id
+                     ${devSCidadeJoin}
+                     LEFT JOIN dash_produtos p ON p.tenant_id = d.tenant_id AND p.id_firebird = d.produto_id_firebird
+                     LEFT JOIN dash_marcas m ON m.tenant_id = p.tenant_id AND m.id_firebird = p.marca_id
+                     WHERE d.tenant_id = $1 AND d.data_devolucao >= $2 AND d.data_devolucao <= $3
+                       ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+                       ${devSExtra}
+                     GROUP BY 1`,
+                    devSellerParams
+                )
+                : Promise.resolve({ rows: [] }),
+        ]);
+
+        // Monta metas_por_vendedor
+        const sellerMap = new Map();
+        const devBySeller = new Map();
+        if (!hasBrandScope) {
+            for (const d of sellerDevsRes.rows) {
+                if (d.vendedor_id != null) devBySeller.set(Number(d.vendedor_id), parseFloat(d.total_dev || 0));
+            }
+        }
+        for (const sg of sellerGoalsRes.rows) {
+            const id = Number(sg.vendedor_id);
+            sellerMap.set(id, { vendedor_id: id, nome: sg.nome, meta: parseFloat(sg.meta || 0), realizado: 0 });
+        }
+        for (const ss of sellerSalesRes.rows) {
+            if (ss.vendedor_id == null) continue;
+            const id = Number(ss.vendedor_id);
+            const cur = sellerMap.get(id) || { vendedor_id: id, nome: ss.nome, meta: 0, realizado: 0 };
+            cur.realizado = round2(parseFloat(ss.realizado || 0) - (devBySeller.get(id) || 0));
+            if (!cur.nome) cur.nome = ss.nome;
+            sellerMap.set(id, cur);
+        }
+
+        const metas_por_vendedor = Array.from(sellerMap.values())
+            .filter(s => s.meta > 0 || Math.abs(s.realizado) > 0.01)
+            .map(s => {
+                const ating = s.meta > 0 ? round1((s.realizado / s.meta) * 100) : 0;
+                const proj = round2((s.realizado / biz.divisor_passados) * biz.dias_uteis);
+                const status = s.meta > 0
+                    ? (ating >= 100 ? 'ATINGIDA' : ating >= 80 ? 'PARCIAL' : 'NAO_ATINGIDA')
+                    : (s.realizado > 0 ? 'PARCIAL' : 'NAO_ATINGIDA');
+                return {
+                    vendedor_id: s.vendedor_id,
+                    nome: s.nome,
+                    meta: round2(s.meta),
+                    meta_total: round2(s.meta),
+                    realizado: round2(s.realizado),
+                    atingimento_pct: ating,
+                    diferenca: round2(s.realizado - s.meta),
+                    projecao: proj,
+                    status,
+                };
+            })
+            .sort((a, b) => (b.meta - a.meta) || (b.realizado - a.realizado));
+
+        // Monta metas_por_marca (normalizada e deduplicada)
+        const brandMap = new Map();
+        const devByBrand = new Map();
+        for (const bd of brandDevsBreakdownRes.rows) {
+            devByBrand.set(bd.marca_norm, parseFloat(bd.total_dev || 0));
+        }
+        for (const bg of brandGoalsRes.rows) {
+            const grp = brandLookup.byId.get(Number(bg.marca_id));
+            const norm = grp ? grp.normalized : `MARCA_${bg.marca_id}`;
+            if (hasBrandScope && !effectiveBrandNorms.includes(norm)) continue;
+            const cur = brandMap.get(norm) || { marca: grp ? grp.nome : `Marca #${bg.marca_id}`, meta: 0, realizado: 0 };
+            cur.meta = round2(cur.meta + parseFloat(bg.meta || 0));
+            brandMap.set(norm, cur);
+        }
+        for (const bs of brandSalesBreakdownRes.rows) {
+            const norm = bs.marca_norm;
+            if (!norm || norm === 'S/ MARCA') continue;
+            if (hasBrandScope && !effectiveBrandNorms.includes(norm)) continue;
+            const grp = brandLookup.byNorm.get(norm);
+            const cur = brandMap.get(norm) || { marca: grp ? grp.nome : bs.marca_label, meta: 0, realizado: 0 };
+            cur.realizado = round2(cur.realizado + parseFloat(bs.realizado || 0) - (devByBrand.get(norm) || 0));
+            brandMap.set(norm, cur);
+        }
+
+        const metas_por_marca = Array.from(brandMap.values())
+            .filter(b => b.meta > 0 || Math.abs(b.realizado) > 0.01)
+            .map(b => {
+                const ating = b.meta > 0 ? round1((b.realizado / b.meta) * 100) : 0;
+                const proj = round2((b.realizado / biz.divisor_passados) * biz.dias_uteis);
+                const status = b.meta > 0
+                    ? (ating >= 100 ? 'ATINGIDA' : ating >= 80 ? 'PARCIAL' : 'NAO_ATINGIDA')
+                    : 'PARCIAL';
+                return {
+                    marca: b.marca,
+                    meta: round2(b.meta),
+                    meta_total: round2(b.meta),
+                    realizado: round2(b.realizado),
+                    atingimento_pct: ating,
+                    diferenca: round2(b.realizado - b.meta),
+                    projecao: proj,
+                    status,
+                };
+            })
+            .sort((a, b) => (b.meta - a.meta) || (b.realizado - a.realizado));
+
+        const atingimentoPct = metaTotal > 0 ? round1((realizadoGlobal / metaTotal) * 100) : 0;
+        const mediaDiaria = round2(realizadoGlobal / biz.divisor_passados);
+        const metaDiaria = round2(metaTotal / biz.dias_uteis);
+        const projecao = round2(mediaDiaria * biz.dias_uteis);
+        const projecaoPct = metaTotal > 0 ? round1((projecao / metaTotal) * 100) : 0;
+
+        const payload = {
+            meta_geral: {
+                meta_total: round2(metaTotal),
+                realizado: round2(realizadoGlobal),
+                qtd_itens: round2(qtdItensGlobal),
+                atingimento_pct: atingimentoPct,
+                diferenca: round2(realizadoGlobal - metaTotal),
+                projecao,
+                projecao_atingimento_pct: projecaoPct,
+                dias_uteis: biz.dias_uteis,
+                dias_passados_uteis: biz.dias_passados_uteis,
+                media_diaria: mediaDiaria,
+                meta_diaria: metaDiaria,
+                dias_restantes: biz.dias_restantes,
+            },
+            metas_por_vendedor,
+            metas_por_marca,
+            metas_por_grupo: [],
+        };
+
+        setCache(cacheKey, payload, 60);
+        res.json(payload);
+    } catch (err) {
+        next(err);
+    }
+});
+
+// GET /api/bi/goals/seller-details?vendedor_id=X&ano=2026&depto_id=...
+router.get('/goals/seller-details', async (req, res, next) => {
+    try {
+        const tenantId = req.tenant.id;
+        const vendedorId = parseInt(req.query.vendedor_id, 10);
+        const ano = parseInt(req.query.ano || new Date().getUTCFullYear(), 10);
+        const deptoId = req.query.depto_id;
+
+        if (!Number.isFinite(vendedorId) || !Number.isFinite(ano)) {
+            return res.status(400).json({ error: 'vendedor_id e ano são obrigatórios.' });
+        }
+
+        // Fail-closed RLS de vendedor
+        const allowedSellers = req.user?.allowedSellers;
+        if (Array.isArray(allowedSellers) && !allowedSellers.map(Number).includes(vendedorId)) {
+            return res.status(403).json({
+                error: 'Acesso negado: você não tem permissão para consultar metas de outro vendedor (RLS).',
+                code: 'FORBIDDEN_RLS_SELLER',
+            });
+        }
+
+        const cacheKey = buildBiCacheKey('goals-seller-details', req);
+        const cached = getCache(cacheKey);
+        if (cached) return res.json(cached);
+
+        const yearStart = `${ano}-01-01 00:00:00+00:00`;
+        const yearEnd = `${ano}-12-31 23:59:59+00:00`;
+
+        const [regras, brandLookup] = await Promise.all([
+            getRegrasMarcasMetas(tenantId),
+            buildTenantBrandLookup(tenantId),
+        ]);
+
+        const salesFilter = cfopUtil.getSalesFilterClause('v');
+        const df = buildDeptoFilter(deptoId, 5, 'v');
+        const dfDev = buildDeptoFilter(deptoId, 5, 'v2');
+
+        const [
+            monthlyGoalsRes,
+            brandGoalsRes,
+            monthlySalesRes,
+            monthlyDevsRes,
+            monthlyBrandSalesRes,
+            monthlyBrandDevsRes,
+        ] = await Promise.all([
+            db.query(
+                `SELECT
+                    EXTRACT(MONTH FROM m.data_referencia AT TIME ZONE 'UTC')::int AS mes,
+                    MAX(m.valor_meta)::numeric(15,2) AS meta_direta,
+                    COALESCE(SUM(mvm.valor_meta), 0)::numeric(15,2) AS meta_marcas
+                 FROM dash_metas_dashboard m
+                 LEFT JOIN dash_metas_vendedor_marca mvm
+                   ON mvm.tenant_id = m.tenant_id AND mvm.meta_vendedor_id = m.id
+                  AND mvm.ano = $3 AND mvm.mes = EXTRACT(MONTH FROM m.data_referencia AT TIME ZONE 'UTC')::int
+                 WHERE m.tenant_id = $1 AND m.referencia_id = $2
+                   AND m.tipo IN ('vendedor_fat', 'vendedor')
+                   AND EXTRACT(YEAR FROM m.data_referencia AT TIME ZONE 'UTC') = $3
+                 GROUP BY 1`,
+                [tenantId, vendedorId, ano]
+            ),
+            db.query(
+                `SELECT
+                    mvm.mes,
+                    mvm.marca_id,
+                    COALESCE(SUM(mvm.valor_meta), 0)::numeric(15,2) AS meta
+                 FROM dash_metas_vendedor_marca mvm
+                 JOIN dash_metas_dashboard m ON m.tenant_id = mvm.tenant_id AND m.id = mvm.meta_vendedor_id
+                 WHERE mvm.tenant_id = $1 AND m.referencia_id = $2 AND mvm.ano = $3
+                   AND m.tipo IN ('vendedor_fat', 'vendedor')
+                   AND mvm.valor_meta > 0
+                 GROUP BY mvm.mes, mvm.marca_id`,
+                [tenantId, vendedorId, ano]
+            ),
+            db.query(
+                `SELECT
+                    EXTRACT(MONTH FROM COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) AT TIME ZONE 'UTC')::int AS mes,
+                    COALESCE(SUM(v.valor_total - COALESCE(v.valor_desconto, 0)), 0)::numeric(15,2) AS realizado
+                 FROM dash_vendas v
+                 WHERE v.tenant_id = $1
+                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                   AND v.vendedor_id_firebird = $4
+                   ${salesFilter}
+                   ${df.clause}
+                 GROUP BY 1`,
+                [tenantId, yearStart, yearEnd, vendedorId, ...df.params]
+            ),
+            regras.deduzir_devolucoes_meta
+                ? db.query(
+                    `SELECT
+                        EXTRACT(MONTH FROM d.data_devolucao AT TIME ZONE 'UTC')::int AS mes,
+                        COALESCE(SUM(d.valor), 0)::numeric(15,2) AS total_dev
+                     FROM dash_devolucoes d
+                     JOIN dash_vendas v2 ON v2.tenant_id = d.tenant_id AND v2.id_firebird = d.venda_id_firebird
+                     WHERE d.tenant_id = $1
+                       AND d.data_devolucao >= $2 AND d.data_devolucao <= $3
+                       AND v2.vendedor_id_firebird = $4
+                       ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+                       ${dfDev.clause}
+                     GROUP BY 1`,
+                    [tenantId, yearStart, yearEnd, vendedorId, ...dfDev.params]
+                )
+                : Promise.resolve({ rows: [] }),
+            db.query(
+                `WITH vf AS MATERIALIZED (
+                    SELECT
+                        v.id_firebird,
+                        v.tenant_id,
+                        EXTRACT(MONTH FROM COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) AT TIME ZONE 'UTC')::int AS mes,
+                        (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liquido_nota,
+                        CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END AS sinal_nota
+                    FROM dash_vendas v
+                    WHERE v.tenant_id = $1
+                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                      AND v.vendedor_id_firebird = $4
+                      ${salesFilter}
+                      ${df.clause}
+                ),
+                itens_tot AS (
+                    SELECT vi.venda_id_firebird, SUM(ABS(COALESCE(vi.valor_total, 0))) AS soma_itens
+                    FROM dash_vendas_itens vi
+                    JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                    WHERE vi.tenant_id = $1
+                    GROUP BY vi.venda_id_firebird
+                )
+                SELECT
+                    vf.mes,
+                    ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA')`)} AS marca_norm,
+                    COALESCE(SUM(
+                        CASE WHEN COALESCE(it.soma_itens, 0) > 0
+                            THEN (ABS(COALESCE(vi.valor_total, 0)) / it.soma_itens) * vf.valor_liquido_nota
+                            ELSE COALESCE(vi.valor_total, 0) * vf.sinal_nota
+                        END
+                    ), 0)::numeric(15,2) AS realizado
+                FROM dash_vendas_itens vi
+                JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                LEFT JOIN itens_tot it ON it.venda_id_firebird = vi.venda_id_firebird
+                LEFT JOIN dash_produtos p ON p.tenant_id = vi.tenant_id AND p.id_firebird = vi.produto_id_firebird
+                LEFT JOIN dash_marcas m ON m.tenant_id = p.tenant_id AND m.id_firebird = p.marca_id
+                WHERE vi.tenant_id = $1
+                GROUP BY vf.mes, 2`,
+                [tenantId, yearStart, yearEnd, vendedorId, ...df.params]
+            ),
+            regras.deduzir_devolucoes_meta
+                ? db.query(
+                    `SELECT
+                        EXTRACT(MONTH FROM d.data_devolucao AT TIME ZONE 'UTC')::int AS mes,
+                        ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA')`)} AS marca_norm,
+                        COALESCE(SUM(d.valor), 0)::numeric(15,2) AS total_dev
+                     FROM dash_devolucoes d
+                     JOIN dash_vendas v2 ON v2.tenant_id = d.tenant_id AND v2.id_firebird = d.venda_id_firebird
+                     LEFT JOIN dash_produtos p ON p.tenant_id = d.tenant_id AND p.id_firebird = d.produto_id_firebird
+                     LEFT JOIN dash_marcas m ON m.tenant_id = p.tenant_id AND m.id_firebird = p.marca_id
+                     WHERE d.tenant_id = $1
+                       AND d.data_devolucao >= $2 AND d.data_devolucao <= $3
+                       AND v2.vendedor_id_firebird = $4
+                       ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+                       ${dfDev.clause}
+                     GROUP BY 1, 2`,
+                    [tenantId, yearStart, yearEnd, vendedorId, ...dfDev.params]
+                )
+                : Promise.resolve({ rows: [] }),
+        ]);
+
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const round1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
+
+        const goalByMonth = new Map();
+        for (const r of monthlyGoalsRes.rows) {
+            const md = parseFloat(r.meta_direta || 0);
+            const mm = parseFloat(r.meta_marcas || 0);
+            goalByMonth.set(Number(r.mes), md > 0 ? md : mm);
+        }
+
+        const salesByMonth = new Map();
+        for (const r of monthlySalesRes.rows) {
+            salesByMonth.set(Number(r.mes), parseFloat(r.realizado || 0));
+        }
+        for (const r of monthlyDevsRes.rows) {
+            const m = Number(r.mes);
+            salesByMonth.set(m, round2((salesByMonth.get(m) || 0) - parseFloat(r.total_dev || 0)));
+        }
+
+        const brandSalesByMonthNorm = new Map();
+        for (const r of monthlyBrandSalesRes.rows) {
+            const key = `${r.mes}:${r.marca_norm}`;
+            brandSalesByMonthNorm.set(key, parseFloat(r.realizado || 0));
+        }
+        for (const r of monthlyBrandDevsRes.rows) {
+            const key = `${r.mes}:${r.marca_norm}`;
+            brandSalesByMonthNorm.set(key, round2((brandSalesByMonthNorm.get(key) || 0) - parseFloat(r.total_dev || 0)));
+        }
+
+        const brandGoalsByMonth = new Map();
+        for (const bg of brandGoalsRes.rows) {
+            const m = Number(bg.mes);
+            if (!brandGoalsByMonth.has(m)) brandGoalsByMonth.set(m, new Map());
+            const mMap = brandGoalsByMonth.get(m);
+            const grp = brandLookup.byId.get(Number(bg.marca_id));
+            const norm = grp ? grp.normalized : `ID_${bg.marca_id}`;
+            const cur = mMap.get(norm) || {
+                marca_id: grp ? grp.id : Number(bg.marca_id),
+                marca: grp ? grp.nome : `Marca #${bg.marca_id}`,
+                norm,
+                meta: 0,
+            };
+            cur.meta = round2(cur.meta + parseFloat(bg.meta || 0));
+            mMap.set(norm, cur);
+        }
+
+        const monthsResult = [];
+        for (let m = 1; m <= 12; m++) {
+            const meta = round2(goalByMonth.get(m) || 0);
+            const realizado = round2(salesByMonth.get(m) || 0);
+            const atingimento_pct = meta > 0 ? round1((realizado / meta) * 100) : 0;
+
+            const mMap = brandGoalsByMonth.get(m) || new Map();
+            const marcas = Array.from(mMap.values())
+                .map(bm => {
+                    const real = round2(brandSalesByMonthNorm.get(`${m}:${bm.norm}`) || 0);
+                    return {
+                        marca_id: bm.marca_id,
+                        marca: bm.marca,
+                        meta: bm.meta,
+                        realizado: real,
+                        atingimento_pct: bm.meta > 0 ? round1((real / bm.meta) * 100) : 0,
+                    };
+                })
+                .sort((a, b) => b.meta - a.meta || a.marca.localeCompare(b.marca, 'pt-BR'));
+
+            monthsResult.push({
+                mes: m,
+                ano,
+                meta,
+                realizado,
+                atingimento_pct,
+                marcas,
+            });
+        }
+
+        setCache(cacheKey, monthsResult, 60);
+        res.json(monthsResult);
+    } catch (err) {
+        next(err);
+    }
+});
+
+// GET /api/bi/goals/promotora-details?promotora_id=X&ano=2026&vendedor_id=...&marca_nome=...
+router.get('/goals/promotora-details', async (req, res, next) => {
+    try {
+        const tenantId = req.tenant.id;
+        const promotoraId = parseInt(req.query.promotora_id, 10);
+        const ano = parseInt(req.query.ano || new Date().getUTCFullYear(), 10);
+        const deptoId = req.query.depto_id;
+        const rawVendedor = req.query.vendedor_id;
+        const rawMarcaNome = req.query.marca_nome ? String(req.query.marca_nome).trim() : null;
+        const filterMarcaNorm = (rawMarcaNome && rawMarcaNome !== 'todas' && rawMarcaNome !== 'all')
+            ? normalizeBrandKey(rawMarcaNome)
+            : null;
+
+        if (!Number.isFinite(promotoraId) || !Number.isFinite(ano)) {
+            return res.status(400).json({ error: 'promotora_id e ano são obrigatórios.' });
+        }
+
+        // Fail-closed RLS de Promotora
+        const role = String(req.user?.role || '').toLowerCase();
+        if (req.user?.is_promotora && role !== 'master' && role !== 'admin') {
+            if (Number(req.user.id) !== promotoraId) {
+                return res.status(403).json({
+                    error: 'Acesso negado: promotora só pode visualizar as próprias metas (RLS).',
+                    code: 'FORBIDDEN_RLS_PROMOTORA',
+                });
+            }
+        }
+
+        // Fail-closed RLS de Vendedor
+        const resolvedSellerId = await resolveSellerIdParam(tenantId, rawVendedor);
+        const allowedSellers = req.user?.allowedSellers;
+        if (Array.isArray(allowedSellers) && resolvedSellerId !== null && !allowedSellers.map(Number).includes(Number(resolvedSellerId))) {
+            return res.status(403).json({
+                error: 'Acesso negado: vendedor fora do seu escopo (RLS).',
+                code: 'FORBIDDEN_RLS_SELLER',
+            });
+        }
+
+        const cacheKey = buildBiCacheKey('goals-promotora-details', req);
+        const cached = getCache(cacheKey);
+        if (cached) return res.json(cached);
+
+        const [regras, brandLookup, promGoalsRes, groupsItemsRes] = await Promise.all([
+            getRegrasMarcasMetas(tenantId),
+            buildTenantBrandLookup(tenantId),
+            db.query(
+                `SELECT mp.id, mp.mes, mp.ano, mp.marca_id, mp.grupo_id, mp.valor_meta,
+                        gp.nome AS grupo_nome
+                 FROM dash_metas_promotora mp
+                 LEFT JOIN dash_metas_grupos_produtos gp ON gp.tenant_id = mp.tenant_id AND gp.id = mp.grupo_id
+                 WHERE mp.tenant_id = $1 AND mp.promotora_id = $2 AND mp.ano = $3 AND mp.valor_meta > 0
+                 ORDER BY mp.mes ASC, mp.id ASC`,
+                [tenantId, promotoraId, ano]
+            ),
+            db.query(
+                `SELECT grupo_id, marca_id, produto_id_firebird
+                 FROM dash_metas_grupos_produtos_itens
+                 WHERE tenant_id = $1`,
+                [tenantId]
+            ),
+        ]);
+
+        // Mapeia regras de cada grupo customizado (brandNorms + brandIds + productIds)
+        const groupDefMap = new Map();
+        for (const it of groupsItemsRes.rows) {
+            const gId = Number(it.grupo_id);
+            if (!groupDefMap.has(gId)) {
+                groupDefMap.set(gId, { brandIds: new Set(), brandNorms: new Set(), prodIds: new Set() });
+            }
+            const def = groupDefMap.get(gId);
+            if (it.marca_id != null) {
+                const mId = Number(it.marca_id);
+                const grp = brandLookup.byId.get(mId);
+                if (grp) {
+                    grp.ids.forEach(id => def.brandIds.add(id));
+                    def.brandNorms.add(grp.normalized);
+                } else {
+                    def.brandIds.add(mId);
+                }
+            }
+            if (it.produto_id_firebird) {
+                def.prodIds.add(String(it.produto_id_firebird).trim());
+            }
+        }
+
+        // Coleta universo de marcas e produtos envolvidos nas metas da promotora no ano para buscar vendas em 1 query só
+        const allTargetBrandIds = new Set();
+        const allTargetBrandNorms = new Set();
+        const allTargetProdIds = new Set();
+
+        const filteredPromGoals = [];
+        for (const row of promGoalsRes.rows) {
+            if (row.grupo_id != null) {
+                const def = groupDefMap.get(Number(row.grupo_id)) || { brandIds: new Set(), brandNorms: new Set(), prodIds: new Set() };
+                if (filterMarcaNorm && !def.brandNorms.has(filterMarcaNorm)) {
+                    continue;
+                }
+                def.brandIds.forEach(id => allTargetBrandIds.add(id));
+                def.brandNorms.forEach(n => allTargetBrandNorms.add(n));
+                def.prodIds.forEach(p => allTargetProdIds.add(p));
+                filteredPromGoals.push({
+                    mes: Number(row.mes),
+                    tipo: 'grupo',
+                    grupo_id: Number(row.grupo_id),
+                    marca_id: null,
+                    nome: row.grupo_nome || `Grupo #${row.grupo_id}`,
+                    meta: parseFloat(row.valor_meta || 0),
+                    def,
+                });
+            } else if (row.marca_id && Number(row.marca_id) > 0) {
+                const mId = Number(row.marca_id);
+                const grp = brandLookup.byId.get(mId);
+                const norm = grp ? grp.normalized : `ID_${mId}`;
+                if (filterMarcaNorm && norm !== filterMarcaNorm) continue;
+                if (grp) {
+                    grp.ids.forEach(id => allTargetBrandIds.add(id));
+                    allTargetBrandNorms.add(grp.normalized);
+                } else {
+                    allTargetBrandIds.add(mId);
+                }
+                filteredPromGoals.push({
+                    mes: Number(row.mes),
+                    tipo: 'marca',
+                    grupo_id: null,
+                    marca_id: grp ? grp.id : mId,
+                    norm,
+                    nome: grp ? grp.nome : `Marca #${mId}`,
+                    meta: parseFloat(row.valor_meta || 0),
+                });
+            }
+        }
+
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const round1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
+
+        if (filteredPromGoals.length === 0) {
+            const empty = Array.from({ length: 12 }, (_, i) => ({
+                mes: i + 1,
+                ano,
+                meta: 0,
+                realizado: 0,
+                atingimento_pct: 0,
+                marcas: [],
+            }));
+            setCache(cacheKey, empty, 60);
+            return res.json(empty);
+        }
+
+        const yearStart = `${ano}-01-01 00:00:00+00:00`;
+        const yearEnd = `${ano}-12-31 23:59:59+00:00`;
+        const salesFilter = cfopUtil.getSalesFilterClause('v');
+
+        const df = buildDeptoFilter(deptoId, 4, 'v');
+        const vf = buildVendedorFilter(resolvedSellerId !== null ? String(resolvedSellerId) : null, 4 + df.params.length, 'v', allowedSellers);
+
+        const salesParams = [tenantId, yearStart, yearEnd, ...df.params, ...vf.params];
+        const bIdsIdx = salesParams.length + 1;
+        const bNormsIdx = salesParams.length + 2;
+        const pIdsIdx = salesParams.length + 3;
+        salesParams.push(Array.from(allTargetBrandIds), Array.from(allTargetBrandNorms), Array.from(allTargetProdIds));
+
+        const dfDev = buildDeptoFilter(deptoId, 4, 'v2');
+        const vfDev = buildVendedorFilter(resolvedSellerId !== null ? String(resolvedSellerId) : null, 4 + dfDev.params.length, 'v2', allowedSellers);
+        const devParams = [tenantId, yearStart, yearEnd, ...dfDev.params, ...vfDev.params];
+        const dbIdsIdx = devParams.length + 1;
+        const dbNormsIdx = devParams.length + 2;
+        const dpIdsIdx = devParams.length + 3;
+        devParams.push(Array.from(allTargetBrandIds), Array.from(allTargetBrandNorms), Array.from(allTargetProdIds));
+
+        const [itemSalesRes, itemDevsRes] = await Promise.all([
+            db.query(
+                `WITH vf AS MATERIALIZED (
+                    SELECT
+                        v.id_firebird,
+                        v.tenant_id,
+                        EXTRACT(MONTH FROM COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) AT TIME ZONE 'UTC')::int AS mes,
+                        (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liquido_nota,
+                        CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END AS sinal_nota
+                    FROM dash_vendas v
+                    WHERE v.tenant_id = $1
+                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                      ${salesFilter}
+                      ${df.clause}
+                      ${vf.clause}
+                ),
+                itens_tot AS (
+                    SELECT vi.venda_id_firebird, SUM(ABS(COALESCE(vi.valor_total, 0))) AS soma_itens
+                    FROM dash_vendas_itens vi
+                    JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                    WHERE vi.tenant_id = $1
+                    GROUP BY vi.venda_id_firebird
+                )
+                SELECT
+                    vf.mes,
+                    vi.id_firebird AS item_id,
+                    p.marca_id,
+                    ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA')`)} AS marca_norm,
+                    vi.produto_id_firebird::text AS prod_id,
+                    (
+                        CASE WHEN COALESCE(it.soma_itens, 0) > 0
+                            THEN (ABS(COALESCE(vi.valor_total, 0)) / it.soma_itens) * vf.valor_liquido_nota
+                            ELSE COALESCE(vi.valor_total, 0) * vf.sinal_nota
+                        END
+                    )::numeric(15,4) AS valor_liquido
+                FROM dash_vendas_itens vi
+                JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                LEFT JOIN itens_tot it ON it.venda_id_firebird = vi.venda_id_firebird
+                LEFT JOIN dash_produtos p ON p.tenant_id = vi.tenant_id AND p.id_firebird = vi.produto_id_firebird
+                LEFT JOIN dash_marcas m ON m.tenant_id = p.tenant_id AND m.id_firebird = p.marca_id
+                WHERE vi.tenant_id = $1
+                  AND (
+                      p.marca_id = ANY($${bIdsIdx}::int[])
+                      OR ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''))`)} = ANY($${bNormsIdx}::text[])
+                      OR vi.produto_id_firebird::text = ANY($${pIdsIdx}::text[])
+                  )`,
+                salesParams
+            ),
+            regras.deduzir_devolucoes_meta
+                ? db.query(
+                    `SELECT
+                        EXTRACT(MONTH FROM d.data_devolucao AT TIME ZONE 'UTC')::int AS mes,
+                        d.id_firebird AS dev_id,
+                        p.marca_id,
+                        ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA')`)} AS marca_norm,
+                        d.produto_id_firebird::text AS prod_id,
+                        COALESCE(d.valor, 0)::numeric(15,4) AS valor_dev
+                     FROM dash_devolucoes d
+                     LEFT JOIN dash_vendas v2 ON v2.tenant_id = d.tenant_id AND v2.id_firebird = d.venda_id_firebird
+                     LEFT JOIN dash_produtos p ON p.tenant_id = d.tenant_id AND p.id_firebird = d.produto_id_firebird
+                     LEFT JOIN dash_marcas m ON m.tenant_id = p.tenant_id AND m.id_firebird = p.marca_id
+                     WHERE d.tenant_id = $1
+                       AND d.data_devolucao >= $2 AND d.data_devolucao <= $3
+                       ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+                       ${dfDev.clause}
+                       ${vfDev.clause}
+                       AND (
+                           p.marca_id = ANY($${dbIdsIdx}::int[])
+                           OR ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''))`)} = ANY($${dbNormsIdx}::text[])
+                           OR d.produto_id_firebird::text = ANY($${dpIdsIdx}::text[])
+                       )`,
+                    devParams
+                )
+                : Promise.resolve({ rows: [] }),
+        ]);
+
+        // Indexa linhas por mês para computação sem duplicação de vendas entre marcas e grupos
+        const salesByMonthRows = new Map();
+        for (const r of itemSalesRes.rows) {
+            const m = Number(r.mes);
+            if (!salesByMonthRows.has(m)) salesByMonthRows.set(m, []);
+            salesByMonthRows.get(m).push({
+                item_id: r.item_id,
+                marca_id: r.marca_id != null ? Number(r.marca_id) : null,
+                marca_norm: r.marca_norm,
+                prod_id: r.prod_id ? String(r.prod_id) : null,
+                valor: parseFloat(r.valor_liquido || 0),
+            });
+        }
+        const devsByMonthRows = new Map();
+        for (const r of itemDevsRes.rows) {
+            const m = Number(r.mes);
+            if (!devsByMonthRows.has(m)) devsByMonthRows.set(m, []);
+            devsByMonthRows.get(m).push({
+                dev_id: r.dev_id,
+                marca_id: r.marca_id != null ? Number(r.marca_id) : null,
+                marca_norm: r.marca_norm,
+                prod_id: r.prod_id ? String(r.prod_id) : null,
+                valor: parseFloat(r.valor_dev || 0),
+            });
+        }
+
+        const itemMatchesTarget = (row, target) => {
+            if (target.tipo === 'grupo') {
+                const { brandIds, brandNorms, prodIds } = target.def;
+                if (row.prod_id && prodIds.has(row.prod_id)) return true;
+                if (row.marca_id != null && brandIds.has(row.marca_id)) return true;
+                if (row.marca_norm && brandNorms.has(row.marca_norm)) return true;
+                return false;
+            }
+            const grp = brandLookup.byNorm.get(target.norm);
+            if (row.marca_norm && row.marca_norm === target.norm) return true;
+            if (row.marca_id != null && grp && grp.ids.includes(row.marca_id)) return true;
+            if (row.marca_id != null && target.marca_id === row.marca_id) return true;
+            return false;
+        };
+
+        const monthsResult = [];
+        for (let m = 1; m <= 12; m++) {
+            const monthTargets = filteredPromGoals.filter(t => t.mes === m);
+            const mSales = salesByMonthRows.get(m) || [];
+            const mDevs = devsByMonthRows.get(m) || [];
+
+            // Agrupa eventuais metas duplicadas para a mesma marca/grupo no mesmo mês
+            const mergedTargets = new Map();
+            for (const t of monthTargets) {
+                const key = t.tipo === 'grupo' ? `G:${t.grupo_id}` : `M:${t.norm}`;
+                const existing = mergedTargets.get(key);
+                if (existing) {
+                    existing.meta = round2(existing.meta + t.meta);
+                } else {
+                    mergedTargets.set(key, { ...t });
+                }
+            }
+            const targetsList = Array.from(mergedTargets.values());
+
+            const seenSaleItems = new Set();
+            const seenDevItems = new Set();
+            let monthRealizado = 0;
+
+            const marcas = targetsList.map(t => {
+                let real = 0;
+                for (const sr of mSales) {
+                    if (itemMatchesTarget(sr, t)) {
+                        real += sr.valor;
+                        if (!seenSaleItems.has(sr.item_id)) {
+                            seenSaleItems.add(sr.item_id);
+                            monthRealizado += sr.valor;
+                        }
+                    }
+                }
+                for (const dr of mDevs) {
+                    if (itemMatchesTarget(dr, t)) {
+                        real -= dr.valor;
+                        if (!seenDevItems.has(dr.dev_id)) {
+                            seenDevItems.add(dr.dev_id);
+                            monthRealizado -= dr.valor;
+                        }
+                    }
+                }
+                const realRounded = round2(real);
+                return {
+                    tipo: t.tipo,
+                    marca_id: t.marca_id,
+                    grupo_id: t.grupo_id,
+                    marca: t.nome,
+                    meta: round2(t.meta),
+                    realizado: realRounded,
+                    atingimento_pct: t.meta > 0 ? round1((realRounded / t.meta) * 100) : 0,
+                };
+            }).sort((a, b) => b.meta - a.meta || a.marca.localeCompare(b.marca, 'pt-BR'));
+
+            const monthMeta = round2(targetsList.reduce((acc, t) => acc + t.meta, 0));
+            const monthRealRounded = round2(monthRealizado);
+
+            monthsResult.push({
+                mes: m,
+                ano,
+                meta: monthMeta,
+                realizado: monthRealRounded,
+                atingimento_pct: monthMeta > 0 ? round1((monthRealRounded / monthMeta) * 100) : 0,
+                marcas,
+            });
+        }
+
+        setCache(cacheKey, monthsResult, 60);
+        res.json(monthsResult);
+    } catch (err) {
+        next(err);
+    }
 });
 
 // GET /api/bi/supplier/analytics
@@ -2513,25 +3880,46 @@ router.get('/supplier/analytics', async (req, res, next) => {
         const df = buildDeptoFilter(deptoId, 4, 'v');
         let nextParamIndex = 4 + df.params.length;
 
+        const vf = buildVendedorFilter(req.query.vendedor_id, nextParamIndex, 'v', req.user?.allowedSellers);
+        nextParamIndex += vf.params.length;
+
         const cf = buildCidadeFilter(cidade, nextParamIndex, 'c');
         nextParamIndex += cf.params.length;
 
         const salesFilter = cfopUtil.getSalesFilterClause('v');
         const cidadeJoin = cf.clause ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : '';
 
-        // Monta params base: $1=tenant, $2=start, $3=end, ...df, ...cf
-        let baseParams = [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...df.params, ...cf.params];
+        // RLS de Marcas para Promotoras (fail-closed)
+        const allowedBrands = req.user?.allowedBrands;
+        let allowedBrandNormSet = null;
+        if (Array.isArray(allowedBrands)) {
+            const lookup = await buildTenantBrandLookup(tenantId);
+            allowedBrandNormSet = new Set();
+            for (const bId of allowedBrands) {
+                const grp = lookup.byId.get(Number(bId));
+                if (grp) allowedBrandNormSet.add(grp.normalized);
+            }
+            if (marca && !allowedBrandNormSet.has(normalizeBrandKey(marca))) {
+                return res.status(403).json({
+                    error: 'Acesso negado: marca fora do escopo autorizado (RLS).',
+                    code: 'FORBIDDEN_RLS_BRAND',
+                });
+            }
+        }
+
+        // Monta params base: $1=tenant, $2=start, $3=end, ...df, ...vf, ...cf
+        let baseParams = [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...df.params, ...vf.params, ...cf.params];
 
         // Índice do parâmetro da marca
         let marcaIdx = baseParams.length + 1;
         let marcaClause = '';
         let paramsWithMarca = [...baseParams];
         if (marca) {
-            marcaClause = ` AND UPPER(TRIM(COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA'))) = UPPER(TRIM($${marcaIdx}))`;
+            marcaClause = ` AND UPPER(TRIM(marca_nome)) = UPPER(TRIM($${marcaIdx}))`;
             paramsWithMarca = [...baseParams, marca];
         }
 
-        // ── Query 1 Unificada: KPIs + Top Cliente + Top Cidade + Top Vendedor + SKUs + Top 30 Produtos em 1 única leitura materializada ──
+        // ── Query 1 Unificada: KPIs + Top Cliente + Top Cidade + Top Vendedor + SKUs + Top 30 Produtos com rateio proporcional de desconto ──
         const consolidatedSalesQuery = `
             WITH vf AS MATERIALIZED (
                 SELECT 
@@ -2539,7 +3927,8 @@ router.get('/supplier/analytics', async (req, res, next) => {
                     v.tenant_id,
                     v.cliente_id_firebird,
                     v.vendedor_id_firebird,
-                    v.valor_total
+                    v.valor_total,
+                    (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq
                 FROM dash_vendas v
                 ${cidadeJoin}
                 WHERE v.tenant_id = $1
@@ -2547,24 +3936,37 @@ router.get('/supplier/analytics', async (req, res, next) => {
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
                   ${salesFilter}
                   ${df.clause}
+                  ${vf.clause}
                   ${cf.clause}
             ),
-            ip AS MATERIALIZED (
+            ip_all AS MATERIALIZED (
                 SELECT 
                     vf.id_firebird AS venda_id,
                     vf.cliente_id_firebird,
                     vf.vendedor_id_firebird,
                     vi.produto_id_firebird,
+                    COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA') AS marca_nome,
                     COALESCE(NULLIF(TRIM(vi.produto), ''), NULLIF(TRIM(p.nome), ''), 'S/ NOME') AS prod_nome,
                     COALESCE(NULLIF(TRIM(p.referencia), ''), NULLIF(TRIM(p.codigo_fabrica), ''), '-') AS apres,
                     vi.quantidade * (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) AS quantidade,
-                    (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) AS valor_real,
+                    CASE
+                        WHEN SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird) > 0 THEN
+                            vf.valor_liq * (
+                                (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) /
+                                SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird)
+                            )
+                        ELSE
+                            (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))
+                    END AS valor_real,
                     (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.custo_unitario * vi.quantidade) AS custo_item
                 FROM dash_vendas_itens vi
                 JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
                 LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
                 WHERE vi.tenant_id = $1
-                  ${marcaClause}
+            ),
+            ip AS MATERIALIZED (
+                SELECT * FROM ip_all
+                WHERE 1=1 ${marcaClause}
             ),
             kpis_agg AS (
                 SELECT 
@@ -2621,10 +4023,10 @@ router.get('/supplier/analytics', async (req, res, next) => {
                 COALESCE((SELECT json_agg(top_prods) FROM top_prods), '[]'::json) AS top_products_rows
         `;
 
-        // ── Query 2: Ranking de Marcas (sem filtro de marca — visão geral) ─
+        // ── Query 2: Ranking de Marcas com rateio proporcional de desconto (sem filtro de marca — visão geral) ─
         const brandQuery = `
             WITH vf AS MATERIALIZED (
-                SELECT v.id_firebird, v.tenant_id, v.valor_total
+                SELECT v.id_firebird, v.tenant_id, v.valor_total, (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq
                 FROM dash_vendas v
                 ${cidadeJoin}
                 WHERE v.tenant_id = $1
@@ -2632,13 +4034,22 @@ router.get('/supplier/analytics', async (req, res, next) => {
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
                   ${salesFilter}
                   ${df.clause}
+                  ${vf.clause}
                   ${cf.clause}
             ),
             itens_ponderados AS (
                 SELECT 
                     COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA') AS marca,
                     vi.quantidade * (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) AS quantidade,
-                    (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) AS valor_real
+                    CASE
+                        WHEN SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird) > 0 THEN
+                            vf.valor_liq * (
+                                (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) /
+                                SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird)
+                            )
+                        ELSE
+                            (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))
+                    END AS valor_real
                 FROM dash_vendas_itens vi
                 JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
                 LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
@@ -2647,8 +4058,7 @@ router.get('/supplier/analytics', async (req, res, next) => {
             SELECT 
                 marca AS nome,
                 SUM(quantidade) AS qtde,
-                SUM(valor_real) AS receita,
-                RANK() OVER (ORDER BY SUM(valor_real) DESC) AS rank
+                SUM(valor_real) AS receita
             FROM itens_ponderados
             GROUP BY marca
             ORDER BY receita DESC
@@ -2661,10 +4071,10 @@ router.get('/supplier/analytics', async (req, res, next) => {
             monthlyStart = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1, 0, 0, 0, 0));
         }
 
-        let monthlyParams = [tenantId, toSafeSqlString(monthlyStart), toSafeSqlString(end), ...df.params, ...cf.params];
+        let monthlyParams = [tenantId, toSafeSqlString(monthlyStart), toSafeSqlString(end), ...df.params, ...vf.params, ...cf.params];
         let monthlyMarcaClause = '';
         if (marca) {
-            monthlyMarcaClause = ` AND UPPER(TRIM(COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA'))) = UPPER(TRIM($${monthlyParams.length + 1}))`;
+            monthlyMarcaClause = ` AND UPPER(TRIM(marca_nome)) = UPPER(TRIM($${monthlyParams.length + 1}))`;
             monthlyParams.push(marca);
         }
 
@@ -2674,6 +4084,7 @@ router.get('/supplier/analytics', async (req, res, next) => {
                     v.id_firebird,
                     v.tenant_id,
                     v.valor_total,
+                    (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq,
                     COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) AS data_ref
                 FROM dash_vendas v
                 ${cidadeJoin}
@@ -2682,20 +4093,90 @@ router.get('/supplier/analytics', async (req, res, next) => {
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
                   ${salesFilter}
                   ${df.clause}
+                  ${vf.clause}
                   ${cf.clause}
+            ),
+            itens_m AS (
+                SELECT
+                    vf.data_ref,
+                    COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA') AS marca_nome,
+                    vi.quantidade * (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) AS qtde,
+                    CASE
+                        WHEN SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird) > 0 THEN
+                            vf.valor_liq * (
+                                (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) /
+                                SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird)
+                            )
+                        ELSE
+                            (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))
+                    END AS valor_real
+                FROM dash_vendas_itens vi
+                JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
+                WHERE vi.tenant_id = $1
             )
             SELECT 
-                TO_CHAR(vf.data_ref, 'MM/YYYY') as mes_ano,
-                DATE_TRUNC('month', vf.data_ref) as mes_trunc,
-                SUM((CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))) as receita,
-                SUM(vi.quantidade * (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END)) as qtde
-            FROM dash_vendas_itens vi
-            JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
-            LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
-            WHERE vi.tenant_id = $1
+                TO_CHAR(data_ref, 'MM/YYYY') as mes_ano,
+                DATE_TRUNC('month', data_ref) as mes_trunc,
+                SUM(valor_real) as receita,
+                SUM(qtde) as qtde
+            FROM itens_m
+            WHERE 1=1
               ${monthlyMarcaClause}
-            GROUP BY TO_CHAR(vf.data_ref, 'MM/YYYY'), DATE_TRUNC('month', vf.data_ref)
+            GROUP BY TO_CHAR(data_ref, 'MM/YYYY'), DATE_TRUNC('month', data_ref)
             ORDER BY mes_trunc ASC
+        `;
+
+        // ── Queries de Devoluções por Marca (período atual) e por Mês (evolução mensal) ──
+        const dfDev = buildDeptoFilter(deptoId, 4, 'v2');
+        let devIdx = 4 + dfDev.params.length;
+        const vfDev = buildVendedorFilter(req.query.vendedor_id, devIdx, 'v2', req.user?.allowedSellers);
+        devIdx += vfDev.params.length;
+        const cfDev = buildCidadeFilter(cidade, devIdx, 'c2');
+        const devBrandParams = [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...dfDev.params, ...vfDev.params, ...cfDev.params];
+        const devCidadeJoin = cfDev.clause ? 'LEFT JOIN dash_clientes c2 ON c2.id_firebird = v2.cliente_id_firebird AND c2.tenant_id = d.tenant_id' : '';
+
+        const devByBrandQuery = `
+            SELECT
+                UPPER(TRIM(COALESCE(NULLIF(TRIM(p2.marca), ''), 'S/ MARCA'))) AS marca_upper,
+                COALESCE(SUM(d.valor), 0) AS total_dev
+            FROM dash_devolucoes d
+            LEFT JOIN dash_vendas v2 ON v2.id_firebird = d.venda_id_firebird AND v2.tenant_id = d.tenant_id
+            ${devCidadeJoin}
+            LEFT JOIN dash_produtos p2 ON p2.id_firebird = d.produto_id_firebird AND p2.tenant_id = d.tenant_id
+            WHERE d.tenant_id = $1
+              AND d.data_devolucao >= $2
+              AND d.data_devolucao <= $3
+              ${dfDev.clause}
+              ${vfDev.clause}
+              ${cfDev.clause}
+              ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+            GROUP BY 1
+        `;
+
+        const devMonthlyParams = [tenantId, toSafeSqlString(monthlyStart), toSafeSqlString(end), ...dfDev.params, ...vfDev.params, ...cfDev.params];
+        let devMonthlyMarcaClause = '';
+        if (marca) {
+            devMonthlyMarcaClause = ` AND UPPER(TRIM(COALESCE(NULLIF(TRIM(p2.marca), ''), 'S/ MARCA'))) = UPPER(TRIM($${devMonthlyParams.length + 1}))`;
+            devMonthlyParams.push(marca);
+        }
+        const devMonthlyQuery = `
+            SELECT
+                TO_CHAR(d.data_devolucao, 'MM/YYYY') AS mes_ano,
+                COALESCE(SUM(d.valor), 0) AS total_dev
+            FROM dash_devolucoes d
+            LEFT JOIN dash_vendas v2 ON v2.id_firebird = d.venda_id_firebird AND v2.tenant_id = d.tenant_id
+            ${devCidadeJoin}
+            ${marca ? 'LEFT JOIN dash_produtos p2 ON p2.id_firebird = d.produto_id_firebird AND p2.tenant_id = d.tenant_id' : ''}
+            WHERE d.tenant_id = $1
+              AND d.data_devolucao >= $2
+              AND d.data_devolucao <= $3
+              ${dfDev.clause}
+              ${vfDev.clause}
+              ${cfDev.clause}
+              ${devMonthlyMarcaClause}
+              ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+            GROUP BY 1
         `;
 
         // ── Query 4: Estoque do Fornecedor/Marca ────────────
@@ -2728,8 +4209,10 @@ router.get('/supplier/analytics', async (req, res, next) => {
 
         const [
             { rows: consolidatedRows },
-            { rows: all_brands_ranked },
-            { rows: monthly },
+            { rows: rawBrandsRanked },
+            { rows: rawMonthly },
+            { rows: devByBrandRows },
+            { rows: devMonthlyRows },
             { rows: allBrands },
             { rows: allCities },
             { rows: allCategories },
@@ -2739,6 +4222,8 @@ router.get('/supplier/analytics', async (req, res, next) => {
             db.query(consolidatedSalesQuery, paramsWithMarca),
             db.query(brandQuery, baseParams),
             db.query(monthlyQuery, monthlyParams),
+            db.query(devByBrandQuery, devBrandParams),
+            db.query(devMonthlyQuery, devMonthlyParams),
             db.query(`
                 SELECT DISTINCT TRIM(p.marca) as marca 
                 FROM dash_produtos p
@@ -2761,8 +4246,41 @@ router.get('/supplier/analytics', async (req, res, next) => {
             db.query(inventoryQuery, invParams)
         ]);
 
+        const devBrandMap = new Map();
+        let totalDevAllBrands = 0;
+        for (const r of devByBrandRows) {
+            const val = parseFloat(r.total_dev || 0);
+            devBrandMap.set(String(r.marca_upper || 'S/ MARCA'), val);
+            totalDevAllBrands += val;
+        }
+        const devMonthlyMap = new Map();
+        for (const r of devMonthlyRows) {
+            devMonthlyMap.set(String(r.mes_ano), parseFloat(r.total_dev || 0));
+        }
+
+        // Deduz devoluções por marca e aplica RLS de Promotora se ativo
+        const all_brands_ranked = rawBrandsRanked
+            .filter(b => !allowedBrandNormSet || allowedBrandNormSet.has(normalizeBrandKey(b.nome)))
+            .map(b => {
+                const key = String(b.nome || 'S/ MARCA').trim().toUpperCase();
+                const netReceita = parseFloat(b.receita || 0) - (devBrandMap.get(key) || 0);
+                return { nome: b.nome, qtde: parseFloat(b.qtde || 0), receita: netReceita };
+            })
+            .sort((a, b) => b.receita - a.receita)
+            .map((b, idx) => ({ ...b, rank: idx + 1 }));
+
+        const monthly = rawMonthly.map(m => ({
+            mes_ano: m.mes_ano,
+            receita: parseFloat(m.receita || 0) - (devMonthlyMap.get(String(m.mes_ano)) || 0),
+            qtde: parseFloat(m.qtde || 0)
+        }));
+
         const cons = consolidatedRows[0] || {};
         const kpiRow = cons.kpis_row || {};
+        const devSelected = marca
+            ? (devBrandMap.get(String(marca).trim().toUpperCase()) || 0)
+            : totalDevAllBrands;
+        const receitaLiquidaOverview = parseFloat(kpiRow.receita || 0) - devSelected;
         const topClient = cons.top_client || 'N/A';
         const topCity = cons.top_city || 'N/A';
         const topSeller = cons.top_seller || 'N/A';
@@ -2837,15 +4355,19 @@ router.get('/supplier/analytics', async (req, res, next) => {
             volume_total: Math.round(stockVolumeTotal * 100) / 100
         };
 
-        // Une marcas de dash_produtos com marcas de vendas do período para garantir 100% de cobertura no dropdown
-        const brandSet = new Set(allBrands.map(b => b.marca).filter(Boolean));
+        // Une marcas de dash_produtos com marcas de vendas do período para garantir 100% de cobertura no dropdown (respeitando RLS de Promotora)
+        const brandSet = new Set(
+            allBrands
+                .map(b => b.marca)
+                .filter(b => b && (!allowedBrandNormSet || allowedBrandNormSet.has(normalizeBrandKey(b))))
+        );
         all_brands_ranked.forEach(b => {
             if (b.nome && b.nome !== 'S/ MARCA') brandSet.add(String(b.nome).trim());
         });
 
         const payload = {
             overview: {
-                receita: parseFloat(kpiRow.receita || 0),
+                receita: Math.round(receitaLiquidaOverview * 100) / 100,
                 custo:   parseFloat(kpiRow.custo   || 0),
                 pedidos: parseInt(kpiRow.pedidos   || 0),
                 clientes: parseInt(kpiRow.clientes || 0)
@@ -3030,10 +4552,6 @@ router.get('/ai-insights', async (req, res, next) => {
 
 router.get('/seller/summary', async (req, res, next) => {
     try {
-        const cacheKey = buildBiCacheKey('seller-summary', req);
-        const cached = getCache(cacheKey);
-        if (cached) return res.json(cached);
-
         const tenantId = req.tenant.id;
         let mes = parseInt(req.query.mes);
         let ano = parseInt(req.query.ano);
@@ -3044,6 +4562,22 @@ router.get('/seller/summary', async (req, res, next) => {
 
         const isAllSellers = !vendedorId || vendedorId === 'todas' || vendedorId === 'all' || vendedorId === 'TODOS' || vendedorId === 'undefined' || vendedorId === 'null';
         const resolvedSellerParam = isAllSellers ? null : (parseInt(vendedorId, 10) || null);
+
+        // Fail-closed RLS de Vendedor
+        const allowedSellers = req.user?.allowedSellers;
+        if (Array.isArray(allowedSellers)) {
+            const allowedIds = allowedSellers.map(Number).filter(Number.isFinite);
+            if (resolvedSellerParam !== null && !allowedIds.includes(Number(resolvedSellerParam))) {
+                return res.status(403).json({
+                    error: 'Acesso negado: vendedor fora do seu escopo autorizado (RLS).',
+                    code: 'FORBIDDEN_RLS_SELLER',
+                });
+            }
+        }
+
+        const cacheKey = buildBiCacheKey('seller-summary', req);
+        const cached = getCache(cacheKey);
+        if (cached) return res.json(cached);
 
         const hasModernPeriod = Boolean(req.query.period || req.query.startDate || req.query.start_date);
 
@@ -3061,8 +4595,8 @@ router.get('/seller/summary', async (req, res, next) => {
         // Obter start e end baseado no date range padrão (com suporte a mes/ano legado)
         let start, end;
         if (mes && ano && !hasModernPeriod) {
-            start = new Date(ano, mes - 1, 1, 0, 0, 0, 0);
-            end = new Date(ano, mes, 0, 23, 59, 59, 999);
+            start = new Date(Date.UTC(ano, mes - 1, 1, 0, 0, 0, 0));
+            end = new Date(Date.UTC(ano, mes, 0, 23, 59, 59, 999));
         } else {
             const range = await getBiDateRange(req, tenantId);
             start = range.start;
@@ -3072,8 +4606,8 @@ router.get('/seller/summary', async (req, res, next) => {
         // Para faturamento anterior (mês anterior relativo ao período atual)
         let prevStart, prevEnd;
         if (mes && ano && !hasModernPeriod) {
-            prevStart = new Date(ano, mes - 2, 1, 0, 0, 0, 0);
-            prevEnd = new Date(ano, mes - 1, 0, 23, 59, 59, 999);
+            prevStart = new Date(Date.UTC(ano, mes - 2, 1, 0, 0, 0, 0));
+            prevEnd = new Date(Date.UTC(ano, mes - 1, 0, 23, 59, 59, 999));
         } else {
             const prevRange = getPreviousPeriodRange(toSafeSqlString(start), toSafeSqlString(end));
             prevStart = prevRange.prevStartObj;
@@ -3082,9 +4616,12 @@ router.get('/seller/summary', async (req, res, next) => {
 
         const salesFilter = cfopUtil.getSalesFilterClause('v');
 
-        // Dynamic filters builder
-        const df = buildDeptoFilter(deptoId, 5, 'v');
-        let nextIdx = 5 + df.params.length;
+        // Dynamic filters builder (incluindo RLS allowedSellers em todas as consultas)
+        const df = buildDeptoFilter(deptoId, 4, 'v');
+        let nextIdx = 4 + df.params.length;
+
+        const vf = buildVendedorFilter(resolvedSellerParam !== null ? String(resolvedSellerParam) : null, nextIdx, 'v', allowedSellers);
+        nextIdx += vf.params.length;
 
         const cf = buildCidadeFilter(cidade, nextIdx, 'c');
         nextIdx += cf.params.length;
@@ -3092,17 +4629,15 @@ router.get('/seller/summary', async (req, res, next) => {
         const mf = buildMarcaFilter(marca, nextIdx, 'vi', 'p');
         nextIdx += mf.params.length;
 
-        const hasItemFilter = (marca && marca !== 'todas' && marca !== 'all' && marca !== 'TODOS');
-        const needsCidadeJoin = (cidade && cidade !== 'todas' && cidade !== 'all' && cidade !== 'TODOS');
+        const hasItemFilter = Boolean(marca && marca !== 'todas' && marca !== 'all' && marca !== 'TODOS');
+        const needsCidadeJoin = Boolean(cidade && cidade !== 'todas' && cidade !== 'all' && cidade !== 'TODOS');
         const needsItemJoin = hasItemFilter;
 
-        const baseParams = [tenantId, null, null, resolvedSellerParam, ...df.params, ...cf.params];
-        if (hasItemFilter) {
-            baseParams.push(...mf.params);
-        }
+        const baseNoItemParams = [tenantId, null, null, ...df.params, ...vf.params, ...cf.params];
+        const baseParams = hasItemFilter ? [...baseNoItemParams, ...mf.params] : [...baseNoItemParams];
 
-        const getQueryParams = (startVal, endVal) => {
-            const arr = [...baseParams];
+        const getQueryParams = (startVal, endVal, withItem = true) => {
+            const arr = withItem ? [...baseParams] : [...baseNoItemParams];
             arr[1] = toSafeSqlString(startVal);
             arr[2] = toSafeSqlString(endVal);
             return arr;
@@ -3117,32 +4652,109 @@ router.get('/seller/summary', async (req, res, next) => {
             salesJoins += ' LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id';
         }
 
-        const salesClauses = `${salesFilter} ${df.clause} ${cf.clause} ${mf.clause}`;
+        const salesClauses = `${salesFilter} ${df.clause} ${vf.clause} ${cf.clause} ${mf.clause}`;
+
+        // Devoluções: NUNCA faz JOIN com dash_vendas_itens (evita multiplicação cartesiana de d.valor!)
+        const dfDev = buildDeptoFilter(deptoId, 4, 'v');
+        let devIdx = 4 + dfDev.params.length;
+        const vfDev = buildVendedorFilter(resolvedSellerParam !== null ? String(resolvedSellerParam) : null, devIdx, 'v', allowedSellers);
+        devIdx += vfDev.params.length;
+        const cfDev = buildCidadeFilter(cidade, devIdx, 'c');
+        devIdx += cfDev.params.length;
+        const mfDev = buildMarcaFilter(marca, devIdx, 'p', 'p');
+
+        const buildDevParams = (startVal, endVal) => [
+            tenantId,
+            toSafeSqlString(startVal),
+            toSafeSqlString(endVal),
+            ...dfDev.params,
+            ...vfDev.params,
+            ...cfDev.params,
+            ...mfDev.params
+        ];
 
         let devJoins = ' LEFT JOIN dash_vendas v ON v.id_firebird = d.venda_id_firebird AND v.tenant_id = d.tenant_id';
         if (needsCidadeJoin) {
             devJoins += ' LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id';
         }
         if (needsItemJoin) {
-            devJoins += ' INNER JOIN dash_vendas_itens vi ON vi.venda_id_firebird = v.id_firebird AND vi.tenant_id = v.tenant_id';
-            devJoins += ' LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id';
+            devJoins += ' LEFT JOIN dash_produtos p ON p.id_firebird = d.produto_id_firebird AND p.tenant_id = d.tenant_id';
         }
 
         const sellerValueExpr = needsItemJoin
             ? '(CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))'
             : '(v.valor_total - COALESCE(v.valor_desconto, 0))';
 
+        // Query de faturamento principal com rateio proporcional de desconto do cabeçalho quando filtrado por marca
+        const buildMainSalesSql = () => needsItemJoin ? `
+            WITH vf AS MATERIALIZED (
+                SELECT v.id_firebird, v.tenant_id, v.cliente_id_firebird, v.valor_total, (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq
+                FROM dash_vendas v
+                ${needsCidadeJoin ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : ''}
+                WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
+            ),
+            ip AS (
+                SELECT
+                    vf.id_firebird,
+                    vf.cliente_id_firebird,
+                    vi.marca,
+                    p.marca AS p_marca,
+                    CASE
+                        WHEN SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird) > 0 THEN
+                            vf.valor_liq * (
+                                (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) /
+                                SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird)
+                            )
+                        ELSE
+                            (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))
+                    END AS valor_rateado
+                FROM dash_vendas_itens vi
+                JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
+                WHERE vi.tenant_id = $1
+            )
+            SELECT
+                COALESCE(SUM(ip.valor_rateado), 0) AS total_bruto,
+                COUNT(DISTINCT ip.id_firebird) AS total_pedidos,
+                COUNT(DISTINCT ip.cliente_id_firebird) AS clientes_ativos
+            FROM ip
+            WHERE 1=1 ${mf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.marca\b/g, 'ip.p_marca')}
+        ` : `
+            SELECT 
+                COALESCE(SUM(v.valor_total - COALESCE(v.valor_desconto, 0)), 0) AS total_bruto,
+                COUNT(DISTINCT v.id_firebird) AS total_pedidos,
+                COUNT(DISTINCT v.cliente_id_firebird) AS clientes_ativos
+            FROM dash_vendas v
+            ${needsCidadeJoin ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : ''}
+            WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+              ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
+        `;
+
         const start12m = new Date(end);
-        start12m.setFullYear(start12m.getFullYear() - 1);
+        start12m.setUTCFullYear(start12m.getUTCFullYear() - 1);
 
-        const dfOrcList = buildDeptoFilter(deptoId, 5, 'v');
-        const cfOrcList = buildCidadeFilter(cidade, 5 + dfOrcList.params.length, 'c');
-        const orcListParams = [tenantId, toSafeSqlString(start), toSafeSqlString(end), resolvedSellerParam, ...dfOrcList.params, ...cfOrcList.params];
+        const dfPortfolio = buildDeptoFilter(deptoId, 2, 'v');
+        const vfPortfolio = buildVendedorFilter(resolvedSellerParam !== null ? String(resolvedSellerParam) : null, 2 + dfPortfolio.params.length, 'v', allowedSellers);
+        const portfolioParams = [tenantId, ...dfPortfolio.params, ...vfPortfolio.params];
+
+        const df12m = buildDeptoFilter(deptoId, 4, 'v');
+        const vf12m = buildVendedorFilter(resolvedSellerParam !== null ? String(resolvedSellerParam) : null, 4 + df12m.params.length, 'v', allowedSellers);
+        const params12m = [tenantId, toSafeSqlString(start12m), toSafeSqlString(end), ...df12m.params, ...vf12m.params];
+
+        const df12mDev = buildDeptoFilter(deptoId, 4, 'v2');
+        const vf12mDev = buildVendedorFilter(resolvedSellerParam !== null ? String(resolvedSellerParam) : null, 4 + df12mDev.params.length, 'v2', allowedSellers);
+        const params12mDev = [tenantId, toSafeSqlString(start12m), toSafeSqlString(end), ...df12mDev.params, ...vf12mDev.params];
+
         const dfOrcRank = buildDeptoFilter(deptoId, 4, 'v');
+        const vfOrcRank = buildVendedorFilter(null, 4 + dfOrcRank.params.length, 'v', allowedSellers);
+        const orcRankParams = [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...dfOrcRank.params, ...vfOrcRank.params];
 
-        const currParams = getQueryParams(start, end);
-        const prevParams = getQueryParams(prevStart, prevEnd);
-        const params12m = [tenantId, toSafeSqlString(start12m), toSafeSqlString(end), resolvedSellerParam];
+        const currParams = getQueryParams(start, end, true);
+        const currNoItemParams = getQueryParams(start, end, false);
+        const prevParams = getQueryParams(prevStart, prevEnd, true);
+        const currDevParams = buildDevParams(start, end);
+        const prevDevParams = buildDevParams(prevStart, prevEnd);
 
         const [
             salesRes,
@@ -3165,45 +4777,29 @@ router.get('/seller/summary', async (req, res, next) => {
             orcamentosListaRes,
             orcamentosRankingRes
         ] = await Promise.all([
-            // 1. Faturamento Mês Atual (Bruto) + Pedidos + Clientes Ativos em uma única leitura
-            db.query(`
-                SELECT 
-                    COALESCE(SUM(${sellerValueExpr}), 0) AS total_bruto,
-                    COUNT(DISTINCT v.id_firebird) AS total_pedidos,
-                    COUNT(DISTINCT v.cliente_id_firebird) AS clientes_ativos
-                FROM dash_vendas v
-                ${salesJoins}
-                WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
-                  ${salesClauses}
-            `, currParams),
+            // 1. Faturamento Mês Atual (com rateio proporcional quando filtrado por marca) + Pedidos + Clientes Ativos
+            db.query(buildMainSalesSql(), currParams),
 
-            // 1b. Devoluções Mês Atual
+            // 1b. Devoluções Mês Atual (sem JOIN cartesiano com dash_vendas_itens)
             db.query(`
                 SELECT COALESCE(SUM(d.valor), 0) AS total
                 FROM dash_devolucoes d
                 ${devJoins}
-                WHERE d.tenant_id = $1 AND d.data_devolucao >= $2 AND d.data_devolucao <= $3 AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
-                  ${df.clause} ${cf.clause} ${mf.clause} ${cfopUtil.getDevolucaoNfFilterClause('v', 'd')}
-            `, currParams),
+                WHERE d.tenant_id = $1 AND d.data_devolucao >= $2 AND d.data_devolucao <= $3
+                  ${dfDev.clause} ${vfDev.clause} ${cfDev.clause} ${mfDev.clause} ${cfopUtil.getDevolucaoNfFilterClause('v', 'd')}
+            `, currDevParams),
 
             // 2. Faturamento Anterior (Mês Anterior)
-            db.query(`
-                SELECT 
-                    COALESCE(SUM(${sellerValueExpr}), 0) AS total_bruto
-                FROM dash_vendas v
-                ${salesJoins}
-                WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
-                  ${salesClauses}
-            `, prevParams),
+            db.query(buildMainSalesSql(), prevParams),
 
             // 2b. Devoluções Mês Anterior
             db.query(`
                 SELECT COALESCE(SUM(d.valor), 0) AS total
                 FROM dash_devolucoes d
                 ${devJoins}
-                WHERE d.tenant_id = $1 AND d.data_devolucao >= $2 AND d.data_devolucao <= $3 AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
-                  ${df.clause} ${cf.clause} ${mf.clause} ${cfopUtil.getDevolucaoNfFilterClause('v', 'd')}
-            `, prevParams),
+                WHERE d.tenant_id = $1 AND d.data_devolucao >= $2 AND d.data_devolucao <= $3
+                  ${dfDev.clause} ${vfDev.clause} ${cfDev.clause} ${mfDev.clause} ${cfopUtil.getDevolucaoNfFilterClause('v', 'd')}
+            `, prevDevParams),
 
             // 3. Clientes Novos
             db.query(`
@@ -3213,19 +4809,16 @@ router.get('/seller/summary', async (req, res, next) => {
                 ${needsItemJoin ? 'INNER JOIN dash_vendas_itens vi ON vi.venda_id_firebird = v.id_firebird AND vi.tenant_id = v.tenant_id LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id' : ''}
                 WHERE c.tenant_id = $1 
                   AND c.data_cadastro >= $2 AND c.data_cadastro <= $3
-                  AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
-                  ${salesFilter} ${df.clause} ${cf.clause} ${mf.clause}
+                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause} ${mf.clause}
             `, currParams),
 
-            // 3b. Clientes na Carteira (sem SubPlan EXISTS em cada linha histórica)
+            // 3b. Clientes na Carteira (respeitando filial, vendedor e RLS)
             db.query(`
                 SELECT COUNT(DISTINCT v.cliente_id_firebird) AS total
                 FROM dash_vendas v
                 WHERE v.tenant_id = $1 
-                  AND ($2::int IS NULL OR v.vendedor_id_firebird = $2::int)
-                  AND COALESCE(v.processo, 1) != 9
-                  AND TRIM(v.status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
-            `, [tenantId, resolvedSellerParam]),
+                  ${salesFilter} ${dfPortfolio.clause} ${vfPortfolio.clause}
+            `, portfolioParams),
 
             // 4. Cidade Top
             db.query(`
@@ -3235,7 +4828,6 @@ router.get('/seller/summary', async (req, res, next) => {
                 ${needsItemJoin ? 'INNER JOIN dash_vendas_itens vi ON vi.venda_id_firebird = v.id_firebird AND vi.tenant_id = v.tenant_id LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id' : ''}
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                  AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
                   ${salesClauses}
                 GROUP BY 1 ORDER BY total DESC LIMIT 1
             `, currParams),
@@ -3243,25 +4835,37 @@ router.get('/seller/summary', async (req, res, next) => {
             // 5. Top Marcas + Top Grupos + Top Produtos consolidados em 1 único scan de dash_vendas_itens
             db.query(`
                 WITH vf AS MATERIALIZED (
-                    SELECT v.id_firebird, (v.valor_total - COALESCE(v.valor_desconto, 0)) as valor_total
+                    SELECT v.id_firebird, v.valor_total, (v.valor_total - COALESCE(v.valor_desconto, 0)) as valor_liq
                     FROM dash_vendas v
                     ${needsCidadeJoin ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : ''}
                     WHERE v.tenant_id = $1 
                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                      AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
-                      ${salesFilter} ${df.clause} ${cf.clause}
+                      ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
                 ),
-                ib AS MATERIALIZED (
+                ib_all AS MATERIALIZED (
                     SELECT
                         COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA') AS marca_nome,
                         COALESCE(NULLIF(TRIM(vi.categoria), ''), NULLIF(TRIM(p.categoria), ''), 'S/ GRUPO') AS grupo_nome,
                         COALESCE(NULLIF(TRIM(vi.produto), ''), NULLIF(TRIM(p.nome), ''), 'Produto ' || COALESCE(vi.produto_id_firebird::text, '?')) AS produto_nome,
-                        ((CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))) AS val
+                        vi.marca AS vi_marca,
+                        p.marca AS p_marca,
+                        CASE
+                            WHEN SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird) > 0 THEN
+                                vf.valor_liq * (
+                                    (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) /
+                                    SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird)
+                                )
+                            ELSE
+                                (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))
+                        END AS val
                     FROM dash_vendas_itens vi
                     JOIN vf ON vf.id_firebird = vi.venda_id_firebird
                     LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
                     WHERE vi.tenant_id = $1
-                      ${mf.clause}
+                ),
+                ib AS (
+                    SELECT * FROM ib_all
+                    WHERE 1=1 ${mf.clause.replace(/\bvi\.marca\b/g, 'ib_all.vi_marca').replace(/\bp\.marca\b/g, 'ib_all.p_marca')}
                 )
                 SELECT
                     (SELECT COALESCE(json_agg(t), '[]'::json) FROM (
@@ -3283,7 +4887,6 @@ router.get('/seller/summary', async (req, res, next) => {
                 ${needsItemJoin ? 'INNER JOIN dash_vendas_itens vi ON vi.venda_id_firebird = v.id_firebird AND vi.tenant_id = v.tenant_id LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id' : ''}
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                  AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
                   ${salesClauses}
                 GROUP BY 1 ORDER BY total DESC LIMIT 10
             `, currParams),
@@ -3297,7 +4900,6 @@ router.get('/seller/summary', async (req, res, next) => {
                 ${salesJoins}
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                  AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
                   ${salesClauses}
                 GROUP BY DATE_TRUNC('day', COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda)), TO_CHAR(COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda), 'DD/MM')
                 ORDER BY DATE_TRUNC('day', COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda)) ASC
@@ -3312,7 +4914,6 @@ router.get('/seller/summary', async (req, res, next) => {
                 ${salesJoins}
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                  AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
                   ${salesClauses}
                 GROUP BY 1 ORDER BY 1 ASC
             `, currParams),
@@ -3327,7 +4928,6 @@ router.get('/seller/summary', async (req, res, next) => {
                 ${salesJoins}
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                  AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
                   ${salesClauses}
                 GROUP BY 1, 2
             `, currParams),
@@ -3346,14 +4946,13 @@ router.get('/seller/summary', async (req, res, next) => {
                 ${needsItemJoin ? 'INNER JOIN dash_vendas_itens vi ON vi.venda_id_firebird = v.id_firebird AND vi.tenant_id = v.tenant_id LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id' : ''}
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                  AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
                   ${salesClauses}
                 GROUP BY v.id_firebird, v.numero_pedido, c.nome, COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda), v.status
                 ORDER BY COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) DESC, v.id_firebird DESC
                 LIMIT 30
             `, currParams),
 
-            // 11a. Evolução nos últimos 12 meses (Vendas)
+            // 11a. Evolução nos últimos 12 meses (Vendas — respeitando filial e RLS)
             db.query(`
                 SELECT 
                     TO_CHAR(COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda), 'MM/YYYY') AS mes_ano,
@@ -3362,13 +4961,12 @@ router.get('/seller/summary', async (req, res, next) => {
                 FROM dash_vendas v
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                  AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
-                  ${salesFilter}
+                  ${salesFilter} ${df12m.clause} ${vf12m.clause}
                 GROUP BY 1, 2
                 ORDER BY mes_trunc ASC
             `, params12m),
 
-            // 11b. Evolução nos últimos 12 meses (Devoluções)
+            // 11b. Evolução nos últimos 12 meses (Devoluções — respeitando filial e RLS)
             db.query(`
                 SELECT 
                     TO_CHAR(d.data_devolucao, 'MM/YYYY') AS mes_ano,
@@ -3377,10 +4975,10 @@ router.get('/seller/summary', async (req, res, next) => {
                 LEFT JOIN dash_vendas v2 ON v2.id_firebird = d.venda_id_firebird AND v2.tenant_id = d.tenant_id
                 WHERE d.tenant_id = $1 
                   AND d.data_devolucao >= $2 AND d.data_devolucao <= $3
-                  AND ($4::int IS NULL OR v2.vendedor_id_firebird = $4::int)
+                  ${df12mDev.clause} ${vf12mDev.clause}
                   ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
                 GROUP BY 1
-            `, params12m),
+            `, params12mDev),
 
             // Nome do vendedor (quando filtrado)
             resolvedSellerParam
@@ -3397,11 +4995,10 @@ router.get('/seller/summary', async (req, res, next) => {
                 WHERE v.tenant_id = $1
                   AND COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) >= $2
                   AND COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) <= $3
-                  AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
                   AND UPPER(TRIM(v.status)) IN ('ABERTO', 'ORÇAMENTO', 'ORCAMENTO', 'PENDENTE')
                   AND COALESCE(v.processo, 1) NOT IN (2, 9)
                   AND COALESCE(v.valor_total, 0) > 0
-                  ${df.clause} ${cf.clause} ${mf.clause}
+                  ${df.clause} ${vf.clause} ${cf.clause} ${mf.clause}
             `, currParams),
 
             // 12b. Orçamentos Lista
@@ -3418,16 +5015,15 @@ router.get('/seller/summary', async (req, res, next) => {
                 WHERE v.tenant_id = $1
                   AND COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) >= $2
                   AND COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) <= $3
-                  AND ($4::int IS NULL OR v.vendedor_id_firebird = $4::int)
                   AND UPPER(TRIM(v.status)) IN ('ABERTO', 'ORÇAMENTO', 'ORCAMENTO', 'PENDENTE')
                   AND COALESCE(v.processo, 1) NOT IN (2, 9)
                   AND COALESCE(v.valor_total, 0) > 0
-                  ${dfOrcList.clause} ${cfOrcList.clause}
+                  ${df.clause} ${vf.clause} ${cf.clause}
                 ORDER BY COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) DESC, v.id_firebird DESC
                 LIMIT 50
-            `, orcListParams),
+            `, currNoItemParams),
 
-            // 12c. Orçamentos Ranking
+            // 12c. Orçamentos Ranking (respeitando filial e RLS)
             db.query(`
                 WITH fat_v AS (
                     SELECT 
@@ -3438,7 +5034,7 @@ router.get('/seller/summary', async (req, res, next) => {
                     WHERE v.tenant_id = $1
                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                      ${salesFilter} ${dfOrcRank.clause}
+                      ${salesFilter} ${dfOrcRank.clause} ${vfOrcRank.clause}
                     GROUP BY v.vendedor_id_firebird
                 ),
                 orc_v AS (
@@ -3453,7 +5049,7 @@ router.get('/seller/summary', async (req, res, next) => {
                       AND UPPER(TRIM(v.status)) IN ('ABERTO', 'ORÇAMENTO', 'ORCAMENTO', 'PENDENTE')
                       AND COALESCE(v.processo, 1) NOT IN (2, 9)
                       AND COALESCE(v.valor_total, 0) > 0
-                      ${dfOrcRank.clause}
+                      ${dfOrcRank.clause} ${vfOrcRank.clause}
                     GROUP BY v.vendedor_id_firebird
                 )
                 SELECT 
@@ -3468,7 +5064,7 @@ router.get('/seller/summary', async (req, res, next) => {
                 LEFT JOIN dash_vendedores vend ON vend.id_firebird = COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird) AND vend.tenant_id = $1
                 WHERE COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird) IS NOT NULL
                 ORDER BY valor_efetivado DESC, orcamentos_valor DESC
-            `, [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...dfOrcRank.params])
+            `, orcRankParams)
         ]);
 
         const faturamento = parseFloat(salesRes.rows[0].total_bruto || 0) - parseFloat(devRes.rows[0].total || 0);
@@ -3632,6 +5228,18 @@ router.get('/seller/summary', async (req, res, next) => {
             };
         });
 
+        // Meta real do vendedor / equipe / marca cadastrada em dash_metas_dashboard / dash_metas_vendedor_marca
+        const realMetaVendedor = await resolvePeriodMetaTotal(tenantId, {
+            startDate: start,
+            endDate: end,
+            deptoId,
+            vendedorId: resolvedSellerParam,
+            marca,
+            allowedSellers: req.user?.allowedSellers ?? null,
+            allowedBrands: req.user?.allowedBrands ?? null,
+            metric: 'faturamento',
+        });
+
         const payload = {
             vendedor_id: resolvedSellerParam || 'todas',
             vendedor_nome,
@@ -3651,7 +5259,7 @@ router.get('/seller/summary', async (req, res, next) => {
             cidade_top,
             cidade_top_valor,
             crescimento_pct,
-            meta_vendedor: 50000.00, // Meta mensal configurada
+            meta_vendedor: Math.round((realMetaVendedor || 0) * 100) / 100,
             clientes_na_carteira,
             cobertura_carteira,
             faturamento_anterior,
@@ -4004,7 +5612,7 @@ router.get('/compras/fornecedor/:id', async (req, res, next) => {
             SELECT 
                 c.id, c.id_firebird, c.nome, c.documento, c.email, c.telefone,
                 c.cidade, c.estado, c.classificacao, c.ativo, c.data_cadastro,
-                c.nome_fantasia, c.razao_social
+                c.nome AS nome_fantasia, c.nome AS razao_social
             FROM dash_clientes c
             WHERE c.tenant_id = $1 AND c.id_firebird = $2
         `, [tenantId, fornecedorId]);
@@ -4130,7 +5738,7 @@ router.get('/compras/pedidos', async (req, res, next) => {
         let idx = 2;
 
         if (search) {
-            whereClause += ` AND (v.numero_pedido ILIKE $${idx} OR v.numero_nota::text ILIKE $${idx} OR c.nome ILIKE $${idx} OR c.razao_social ILIKE $${idx} OR c.documento ILIKE $${idx} OR c.cidade ILIKE $${idx})`;
+            whereClause += ` AND (v.numero_pedido ILIKE $${idx} OR v.numero_nota::text ILIKE $${idx} OR c.nome ILIKE $${idx} OR c.documento ILIKE $${idx} OR c.cidade ILIKE $${idx})`;
             params.push(`%${search}%`);
             idx++;
         }

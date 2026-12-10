@@ -3,7 +3,7 @@ import axios from 'axios'
 import api from '../services/api'
 
 export interface User {
-  id?: number
+  id?: number | string
   email: string
   nome: string
   role?: string
@@ -11,6 +11,9 @@ export interface User {
   versao?: string
   layout_version?: string
   available_versions?: string[]
+  is_promotora?: boolean
+  allowedSellers?: number[] | null
+  allowedBrands?: number[] | null
 }
 
 interface AuthState {
@@ -50,9 +53,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
                 if (!state.user) return {}
                 const merged: User = {
                   ...state.user,
+                  id: data.user.id ?? state.user.id,
                   role: data.user.role || state.user.role,
                   permissions: data.user.permissions || state.user.permissions,
                   available_versions: data.user.available_versions || state.user.available_versions,
+                  is_promotora: data.user.is_promotora ?? state.user.is_promotora,
+                  allowedSellers: data.user.allowedSellers !== undefined ? data.user.allowedSellers : state.user.allowedSellers,
+                  allowedBrands: data.user.allowedBrands !== undefined ? data.user.allowedBrands : state.user.allowedBrands,
                 }
                 localStorage.setItem('coliseu_user', JSON.stringify(merged))
                 return { user: merged }

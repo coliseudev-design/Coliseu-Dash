@@ -14,6 +14,7 @@ import { useBranchPeriodQuery } from '../../hooks/useApi';
 import PeriodFilter from '../../components/PeriodFilter';
 import { formatBRL, formatNum, formatGrowthPct } from '../../utils/format';
 import FaturamentoPeriodoCard from '../../components/bi/FaturamentoPeriodoCard';
+import MetaSpeedometerPanel from '../../components/bi/MetaSpeedometerPanel';
 import clsx from 'clsx';
 
 const CustomTooltip = ({ active, payload, label }: any) => {
@@ -162,7 +163,14 @@ export default function SalesIntelligenceDashboard() {
     compare_mode: compareMode
   }), [selectedVendedor, selectedMarca, compareMode]);
 
+  const goalsParams = useMemo(() => ({
+    vendedor_id: selectedVendedor !== 'todas' ? selectedVendedor : undefined,
+    marca: selectedMarca !== 'todas' ? selectedMarca : undefined,
+    ...(compareMode === 'ano_acumulado' ? { period: 'ytd' } : {}),
+  }), [selectedVendedor, selectedMarca, compareMode]);
+
   const visaoQuery = useBranchPeriodQuery<any>('/estatisticas/visao-estrategica', params);
+  const goalsQuery = useBranchPeriodQuery<any>('/bi/goals/summary', goalsParams);
   const vd = useBranchPeriodQuery<any>('/ranking/vendedores', { limit: 100, marca: selectedMarca !== 'todas' ? selectedMarca : undefined });
   const prod = useBranchPeriodQuery<any>('/ranking/produtos', { limit: 100, marca: selectedMarca !== 'todas' ? selectedMarca : undefined, vendedor_id: selectedVendedor !== 'todas' ? selectedVendedor : undefined });
   const cli = useBranchPeriodQuery<any>('/ranking/clientes', { limit: 100, marca: selectedMarca !== 'todas' ? selectedMarca : undefined, vendedor_id: selectedVendedor !== 'todas' ? selectedVendedor : undefined });
@@ -259,7 +267,7 @@ export default function SalesIntelligenceDashboard() {
             >
               <option value="todas">Vendedor: Todos</option>
               {vd.data?.data?.map((v: any) => (
-                <option key={v.id || v.nome} value={v.nome}>{v.nome}</option>
+                <option key={v.id || v.nome} value={v.id || v.nome}>{v.nome}</option>
               ))}
             </select>
             <ChevronDown size={13} className="absolute right-2 top-1/2 -translate-y-1/2 text-text-secondary pointer-events-none" />
@@ -360,17 +368,29 @@ export default function SalesIntelligenceDashboard() {
                 className={clsx(
                   "px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer inline-flex items-center gap-1 whitespace-nowrap",
                   viewMetric === 'metas'
-                    ? "bg-bg-primary text-text-primary shadow-xs border border-border"
+                    ? "bg-emerald-600 text-white shadow-xs"
                     : "text-text-secondary hover:text-text-primary"
                 )}
               >
-                <Target size={12} className="text-amber-500" /> Metas
+                <Target size={12} className={viewMetric === 'metas' ? 'text-white' : 'text-amber-500'} /> 🎯 Metas
               </button>
             </div>
           </div>
         </div>
 
-        {/* Card Body: Comparativos */}
+        {/* Card Body: MODO METAS (Velocímetro SVG) ou Comparativos */}
+        {viewMetric === 'metas' ? (
+          <MetaSpeedometerPanel
+            realizado={goalsQuery.data?.meta_geral?.realizado ?? (compareMode === 'ano_acumulado' ? ytdAtual : faturamentoAtual)}
+            metaTotal={goalsQuery.data?.meta_geral?.meta_total ?? 0}
+            periodoLabel={
+              compareMode === 'ano_acumulado'
+                ? (data?.corte_label_atual || `Acumulado ${currentYear}`)
+                : (data?.periodo_atual_label || 'Consolidado no período')
+            }
+            isLoading={goalsQuery.isLoading}
+          />
+        ) : (
         <div className="space-y-4">
           <div className="grid grid-cols-1 lg:grid-cols-3 items-center gap-4">
             {/* Esquerda: Faturamento Mês Atual / Acumulado */}
@@ -475,6 +495,7 @@ export default function SalesIntelligenceDashboard() {
             </div>
           )}
         </div>
+        )}
       </div>
 
       {/* 3. GRID DE 8 CARDS DE KPIS EXECUTIVOS (2 LINHAS X 4 COLUNAS AUTO-ADAPTÁVEIS) */}

@@ -14,6 +14,7 @@ import { formatBRL, formatBRLCompact, formatNum, formatGrowthPct } from '../util
 import { usePeriodStore, PERIOD_OPTIONS, type PeriodKey } from '../store/periodStore'
 import PeriodFilter from '../components/PeriodFilter'
 import FaturamentoPeriodoCard from '../components/bi/FaturamentoPeriodoCard'
+import MetaSpeedometerPanel from '../components/bi/MetaSpeedometerPanel'
 import clsx from 'clsx'
 
 // ─── Sparkline Component ──────────────────────────────────────────────────────
@@ -131,6 +132,7 @@ export default function HomeV1() {
   const [selectedVendedor, setSelectedVendedor] = useState('todas')
   const [selectedMarca, setSelectedMarca] = useState('todas')
   const [selectedCidade, setSelectedCidade] = useState('todas')
+  const [showMetasMode, setShowMetasMode] = useState(false)
 
   // ─── Mobile Layout States ──────────────────────────────────────────────────
   const [isMobile, setIsMobile] = useState(false)
@@ -150,11 +152,18 @@ export default function HomeV1() {
     if (selectedVendedor !== 'todas') {
       p.vendedor_id = selectedVendedor
     }
+    if (selectedMarca !== 'todas') {
+      p.marca = selectedMarca
+    }
+    if (selectedCidade !== 'todas') {
+      p.cidade = selectedCidade
+    }
     return p
-  }, [selectedVendedor])
+  }, [selectedVendedor, selectedMarca, selectedCidade])
 
   // ─── API Queries ────────────────────────────────────────────────────────────
   const ov = useBranchPeriodQuery<any>('/estatisticas/overview', queryParams)
+  const goalsQuery = useBranchPeriodQuery<any>('/bi/goals/summary', queryParams)
   const kpisQuery = useBranchPeriodQuery<any>('/estatisticas/kpis', queryParams)
   const vd = useBranchPeriodQuery<any>('/ranking/vendedores', { ...queryParams, limit: 100 })
   const marcasQuery = useBranchPeriodQuery<any>('/ranking/marcas', { ...queryParams, limit: 100 })
@@ -240,9 +249,59 @@ export default function HomeV1() {
       {/* ── HERO KPI: FATURAMENTO PRINCIPAL COMPARATIVO ──────────────────── */}
       {(!isMobile || activeTab === 'estatisticas') && (
         <>
-          <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800/80 rounded-2xl p-4 sm:p-5 shadow-sm relative overflow-hidden flex flex-col lg:flex-row lg:items-center justify-between gap-4 transition-all duration-300 hover:shadow-md">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800/80 rounded-2xl p-4 sm:p-5 shadow-sm relative overflow-hidden flex flex-col gap-4 transition-all duration-300 hover:shadow-md">
             <div className="absolute left-0 top-0 h-full w-1.5 bg-[#00a896] rounded-l-2xl" />
 
+            {/* Top Toggle: Comparativo | 🎯 Metas */}
+            <div className="pl-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800/80 pb-2.5">
+              <span className="text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-widest">
+                {showMetasMode ? 'Acompanhamento de Metas no Período' : 'Resumo Executivo de Faturamento'}
+              </span>
+              <div className="inline-flex items-center bg-slate-100 dark:bg-slate-800 p-0.5 rounded-xl border border-slate-200/80 dark:border-slate-700 gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowMetasMode(false)}
+                  className={clsx(
+                    'px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer inline-flex items-center gap-1',
+                    !showMetasMode
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  )}
+                >
+                  <DollarSign size={12} className="text-emerald-500" />
+                  <span>Faturamento</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowMetasMode(true)}
+                  className={clsx(
+                    'px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer inline-flex items-center gap-1',
+                    showMetasMode
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  )}
+                >
+                  <Target size={12} className={showMetasMode ? 'text-white' : 'text-amber-500'} />
+                  <span>🎯 Metas</span>
+                </button>
+              </div>
+            </div>
+
+            {showMetasMode ? (
+              <div className="pl-3">
+                <MetaSpeedometerPanel
+                  realizado={goalsQuery.data?.meta_geral?.realizado ?? totalPeriodo}
+                  metaTotal={goalsQuery.data?.meta_geral?.meta_total ?? 0}
+                  periodoLabel={
+                    kpisQuery.data?.period?.start
+                      ? `${formatDateBRL(kpisQuery.data.period.start)} a ${formatDateBRL(kpisQuery.data.period.end)}`
+                      : 'Consolidado no período'
+                  }
+                  isLoading={goalsQuery.isLoading}
+                />
+              </div>
+            ) : (
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             {/* Current Period */}
             <div className="flex-1 min-w-0 pl-3 flex items-center gap-3.5">
               <div className="p-2.5 sm:p-3 bg-emerald-50 rounded-xl text-emerald-600 dark:bg-emerald-950/30 dark:text-emerald-400 shrink-0">
@@ -297,6 +356,8 @@ export default function HomeV1() {
                 <BarChart2 size={22} />
               </div>
             </div>
+            </div>
+            )}
           </div>
 
           {/* ── ROW 2 OF KPIs: TOP PERFORMANCE ENTITIES (4 Cards Auto-Adaptáveis) ── */}

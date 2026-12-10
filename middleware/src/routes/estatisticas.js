@@ -5,9 +5,10 @@ const router = express.Router();
 const db = require('../db/postgres');
 const { getPeriodRange } = require('../utils/period');
 const { getCache, setCache } = require('../config/cache');
-const { buildDeptoFilter, buildVendedorFilter } = require('./filiais');
+const { buildDeptoFilter, buildVendedorFilter, buildCidadeFilter, buildMarcaFilter } = require('./filiais');
 const cfopUtil = require('../utils/cfop');
 const { getFiscalStockMap } = require('../utils/fiscalStock');
+const { resolvePeriodMetaTotal } = require('../utils/goalsHelper');
 
 // GET /api/estatisticas/overview
 router.get('/overview', async (req, res, next) => {
@@ -173,6 +174,28 @@ router.get('/overview', async (req, res, next) => {
         const qtdMes = parseInt(vMes.rows[0].qtd);
         const ticketMedio = qtdMes > 0 ? totalMes / qtdMes : 0;
 
+        // Meta real do período (substitui mock totalMes * 1.15)
+        let realMetaTotal = 0;
+        try {
+            const { parseDateString } = require('../utils/period');
+            const parsedStart = parseDateString(start, 'T00:00:00Z');
+            const parsedEnd = parseDateString(end, 'T23:59:59Z');
+            const parsedSellerId = (vendedorId && vendedorId !== 'todas' && vendedorId !== 'all' && /^\d+$/.test(String(vendedorId).trim()))
+                ? parseInt(vendedorId, 10)
+                : null;
+            realMetaTotal = await resolvePeriodMetaTotal(tenantId, {
+                startDate: parsedStart,
+                endDate: parsedEnd,
+                deptoId,
+                vendedorId: parsedSellerId,
+                allowedSellers: req.user?.allowedSellers ?? null,
+                allowedBrands: req.user?.allowedBrands ?? null,
+                metric: 'faturamento',
+            });
+        } catch {
+            realMetaTotal = 0;
+        }
+
         const result = {
             hoje: { 
                 total: totalHoje, 
@@ -199,7 +222,7 @@ router.get('/overview', async (req, res, next) => {
                 qtd: parseInt(vAnterior.rows[0].qtd),
                 qtd_itens: parseFloat(vAnterior.rows[0].qtd_itens || 0)
             },
-            meta_total: totalMes * 1.15,
+            meta_total: Math.round((realMetaTotal || 0) * 100) / 100,
             pedidos_abertos: parseInt(pAbertos.rows[0].qtd),
             pedidos_processados: parseInt(pProc.rows[0].qtd),
             pedidos_cancelados: parseInt(pCanc.rows[0].qtd),
@@ -222,16 +245,17 @@ router.get('/overview', async (req, res, next) => {
 router.get('/visao-estrategica', async (req, res, next) => {
     try {
         const tenantId = req.tenant.id;
-        const period = req.query.period || 'currentMonth';
+        const period = req.query.period || 'thisMonth';
         const { start_date, end_date } = req.query;
         const deptoId = req.query.depto_id;
         const vendedorId = req.query.vendedor_id;
         const marca = req.query.marca;
+        const cidade = req.query.cidade;
         const compareMode = req.query.compare_mode || 'ano_acumulado'; // 'mes_anterior' | 'mesmo_mes_ano_ant' | 'ano_acumulado'
 
         const nfFlag = cfopUtil.isOnlyNfSalesActive() ? `nf1:${cfopUtil.getActiveCfopsKey()}` : 'nf0';
         const sellersKey = Array.isArray(req.user?.allowedSellers) ? req.user.allowedSellers.join(',') : 'all';
-        const cacheKey = `visao-estrategica:${tenantId}:${period}:${start_date || ''}:${end_date || ''}:${deptoId || 'todas'}:${vendedorId || 'todas'}:${marca || 'todas'}:${compareMode}:${nfFlag}:${sellersKey}`;
+        const cacheKey = `visao-estrategica:${tenantId}:${period}:${start_date || ''}:${end_date || ''}:${deptoId || 'todas'}:${vendedorId || 'todas'}:${marca || 'todas'}:${cidade || 'todas'}:${compareMode}:${nfFlag}:${sellersKey}`;
         const cached = getCache(cacheKey);
         if (cached) return res.json(cached);
 
@@ -246,28 +270,29 @@ router.get('/visao-estrategica', async (req, res, next) => {
         const currentYear = endDateObj.getUTCFullYear();
         const prevYear = currentYear - 1;
 
-        // Filtro de departamento e vendedor
+        // Filtro de departamento, vendedor e cidade
         const df = buildDeptoFilter(deptoId, 4, 'v');
-        const vf = buildVendedorFilter(vendedorId, 4 + df.params.length, 'v', req.user?.allowedSellers);
+        let nextIdx = 4 + df.params.length;
+        const vf = buildVendedorFilter(vendedorId, nextIdx, 'v', req.user?.allowedSellers);
+        nextIdx += vf.params.length;
+        const cf = buildCidadeFilter(cidade, nextIdx, 'c');
+        nextIdx += cf.params.length;
+
+        const cidadeJoin = cf.clause
+            ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id'
+            : '';
 
         // Filtro de marca opcional
-        let marcaClause = '';
         let marcaItemClause = '';
         let marcaParams = [];
         const hasMarcaFilter = Boolean(marca && marca !== 'todas' && marca !== 'all' && marca !== 'TODAS');
         if (hasMarcaFilter) {
-            const nextIdx = 4 + df.params.length + vf.params.length;
-            marcaClause = ` AND EXISTS (
-                SELECT 1 FROM dash_vendas_itens vi2 
-                LEFT JOIN dash_produtos p2 ON p2.id_firebird = vi2.produto_id_firebird AND p2.tenant_id = vi2.tenant_id
-                WHERE vi2.venda_id_firebird = v.id_firebird AND vi2.tenant_id = v.tenant_id
-                  AND UPPER(TRIM(COALESCE(NULLIF(TRIM(vi2.marca), ''), NULLIF(TRIM(p2.marca), ''), ''))) = UPPER(TRIM($${nextIdx}))
-            )`;
             marcaItemClause = ` AND UPPER(TRIM(COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), ''))) = UPPER(TRIM($${nextIdx}))`;
             marcaParams.push(marca);
         }
 
-        const allExtraParams = [...df.params, ...vf.params, ...marcaParams];
+        const baseExtraParams = [...df.params, ...vf.params, ...cf.params];
+        const allExtraParams = [...baseExtraParams, ...marcaParams];
         const salesFilter = cfopUtil.getSalesFilterClause('v');
 
         // Ranges para os comparativos
@@ -282,34 +307,89 @@ router.get('/visao-estrategica', async (req, res, next) => {
         const samePeriodPrevYearStartStr = require('../utils/period').toSafeSqlString(samePeriodPrevYearStartObj);
         const samePeriodPrevYearEndStr = require('../utils/period').toSafeSqlString(samePeriodPrevYearEndObj);
 
-        // 3. YTD Ano Atual (01/Jan até o corte)
-        const ytdCurrentStartStr = `${currentYear}-01-01 00:00:00`;
+        // 3. YTD Ano Atual (01/Jan até o corte, UTC explícito)
+        const ytdCurrentStartStr = `${currentYear}-01-01 00:00:00+00:00`;
         const ytdCurrentEndStr = require('../utils/period').toSafeSqlString(endDateObj);
 
-        // 4. YTD Ano Anterior (01/Jan até o mesmo corte no ano anterior)
-        const ytdPrevStartStr = `${prevYear}-01-01 00:00:00`;
+        // 4. YTD Ano Anterior (01/Jan até o mesmo corte no ano anterior, UTC explícito)
+        const ytdPrevStartStr = `${prevYear}-01-01 00:00:00+00:00`;
         const ytdPrevEndObj = new Date(endDateObj);
         ytdPrevEndObj.setUTCFullYear(prevYear);
         const ytdPrevEndStr = require('../utils/period').toSafeSqlString(ytdPrevEndObj);
 
-        // 5. Ano Anterior Fechado Completo (12 Meses)
-        const prevYearFullStartStr = `${prevYear}-01-01 00:00:00`;
-        const prevYearFullEndStr = `${prevYear}-12-31 23:59:59`;
+        // 5. Ano Anterior Fechado Completo (12 Meses, UTC explícito)
+        const prevYearFullStartStr = `${prevYear}-01-01 00:00:00+00:00`;
+        const prevYearFullEndStr = `${prevYear}-12-31 23:59:59+00:00`;
+
+        // Helper para devoluções por período (paridade exata com /overview e /bi/goals/summary)
+        const dfDev = buildDeptoFilter(deptoId, 4, 'v2');
+        let devIdx = 4 + dfDev.params.length;
+        const vfDev = buildVendedorFilter(vendedorId, devIdx, 'v2', req.user?.allowedSellers);
+        devIdx += vfDev.params.length;
+        const cfDev = buildCidadeFilter(cidade, devIdx, 'c2');
+        devIdx += cfDev.params.length;
+        const mfDev = buildMarcaFilter(marca, devIdx, 'p2', 'p2');
+        const devExtraParams = [...dfDev.params, ...vfDev.params, ...cfDev.params, ...mfDev.params];
+
+        const queryDevolucoes = (startStr, endStr) => db.query(`
+            SELECT COALESCE(SUM(d.valor), 0) AS total
+            FROM dash_devolucoes d
+            LEFT JOIN dash_vendas v2 ON v2.id_firebird = d.venda_id_firebird AND v2.tenant_id = d.tenant_id
+            ${cfDev.clause ? 'LEFT JOIN dash_clientes c2 ON c2.id_firebird = v2.cliente_id_firebird AND c2.tenant_id = v2.tenant_id' : ''}
+            ${mfDev.clause ? 'LEFT JOIN dash_produtos p2 ON p2.id_firebird = d.produto_id_firebird AND p2.tenant_id = d.tenant_id' : ''}
+            WHERE d.tenant_id = $1
+              AND d.data_devolucao >= $2
+              AND d.data_devolucao <= $3
+              ${dfDev.clause}
+              ${vfDev.clause}
+              ${cfDev.clause}
+              ${mfDev.clause}
+              ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+        `, [tenantId, startStr, endStr, ...devExtraParams]);
 
         const queryVendas = (startStr, endStr) => {
             if (hasMarcaFilter) {
                 return db.query(`
+                    WITH vf AS MATERIALIZED (
+                        SELECT
+                            v.id_firebird,
+                            v.tenant_id,
+                            v.cliente_id_firebird,
+                            v.valor_total,
+                            (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq
+                        FROM dash_vendas v
+                        ${cidadeJoin}
+                        WHERE v.tenant_id = $1
+                          AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                          AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                          ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
+                    ),
+                    ip AS (
+                        SELECT
+                            vf.id_firebird,
+                            vf.cliente_id_firebird,
+                            vi.marca AS vi_marca,
+                            p.marca AS p_marca,
+                            CASE
+                                WHEN SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird) > 0 THEN
+                                    vf.valor_liq * (
+                                        (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) /
+                                        SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird)
+                                    )
+                                ELSE
+                                    (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))
+                            END AS valor_rateado
+                        FROM dash_vendas_itens vi
+                        JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                        LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
+                        WHERE vi.tenant_id = $1
+                    )
                     SELECT 
-                        COALESCE(SUM((CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))), 0) AS total,
-                        COUNT(DISTINCT v.id_firebird) AS qtd_pedidos,
-                        COUNT(DISTINCT v.cliente_id_firebird) AS clientes_unicos
-                    FROM dash_vendas v
-                    JOIN dash_vendas_itens vi ON vi.venda_id_firebird = v.id_firebird AND vi.tenant_id = v.tenant_id
-                    LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
-                    WHERE v.tenant_id = $1 
-                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
-                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-                      ${salesFilter} ${df.clause} ${vf.clause} ${marcaItemClause}
+                        COALESCE(SUM(ip.valor_rateado), 0) AS total,
+                        COUNT(DISTINCT ip.id_firebird) AS qtd_pedidos,
+                        COUNT(DISTINCT ip.cliente_id_firebird) AS clientes_unicos
+                    FROM ip
+                    WHERE UPPER(TRIM(COALESCE(NULLIF(TRIM(ip.vi_marca), ''), NULLIF(TRIM(ip.p_marca), ''), ''))) = UPPER(TRIM($${nextIdx}))
                 `, [tenantId, startStr, endStr, ...allExtraParams]);
             }
             return db.query(`
@@ -318,63 +398,66 @@ router.get('/visao-estrategica', async (req, res, next) => {
                     COUNT(DISTINCT v.id_firebird) AS qtd_pedidos,
                     COUNT(DISTINCT v.cliente_id_firebird) AS clientes_unicos
                 FROM dash_vendas v
+                ${cidadeJoin}
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-                  ${salesFilter} ${df.clause} ${vf.clause}
-            `, [tenantId, startStr, endStr, ...allExtraParams]);
+                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
+            `, [tenantId, startStr, endStr, ...baseExtraParams]);
         };
 
         const [
-            vAtual,
-            vPrevPeriod,
-            vSameMonthPrevYear,
-            vYtdCurrent,
-            vYtdPrev,
-            vPrevYearFull,
+            vAtual, dAtual,
+            vPrevPeriod, dPrevPeriod,
+            vSameMonthPrevYear, dSameMonthPrevYear,
+            vYtdCurrent, dYtdCurrent,
+            vYtdPrev, dYtdPrev,
+            vPrevYearFull, dPrevYearFull,
             topSellersRes,
             topClientsRes,
             topBrandsRes,
             topCitiesRes,
             totalClientsBaseRes
         ] = await Promise.all([
-            queryVendas(start, end),
-            queryVendas(prevStartStr, prevEndStr),
-            queryVendas(samePeriodPrevYearStartStr, samePeriodPrevYearEndStr),
-            queryVendas(ytdCurrentStartStr, ytdCurrentEndStr),
-            queryVendas(ytdPrevStartStr, ytdPrevEndStr),
-            queryVendas(prevYearFullStartStr, prevYearFullEndStr),
+            queryVendas(start, end), queryDevolucoes(start, end),
+            queryVendas(prevStartStr, prevEndStr), queryDevolucoes(prevStartStr, prevEndStr),
+            queryVendas(samePeriodPrevYearStartStr, samePeriodPrevYearEndStr), queryDevolucoes(samePeriodPrevYearStartStr, samePeriodPrevYearEndStr),
+            queryVendas(ytdCurrentStartStr, ytdCurrentEndStr), queryDevolucoes(ytdCurrentStartStr, ytdCurrentEndStr),
+            queryVendas(ytdPrevStartStr, ytdPrevEndStr), queryDevolucoes(ytdPrevStartStr, ytdPrevEndStr),
+            queryVendas(prevYearFullStartStr, prevYearFullEndStr), queryDevolucoes(prevYearFullStartStr, prevYearFullEndStr),
 
             // Top Vendedor
             hasMarcaFilter ? db.query(`
                 SELECT COALESCE(NULLIF(TRIM(vd.nome), ''), 'Vendedor ' || COALESCE(v.vendedor_id_firebird::text, '?')) AS nome, 
                        SUM((CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))) AS total
                 FROM dash_vendas v
+                ${cidadeJoin}
                 JOIN dash_vendas_itens vi ON vi.venda_id_firebird = v.id_firebird AND vi.tenant_id = v.tenant_id
                 LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
                 LEFT JOIN dash_vendedores vd ON vd.id_firebird = v.vendedor_id_firebird AND vd.tenant_id = v.tenant_id
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-                  ${salesFilter} ${df.clause} ${vf.clause} ${marcaItemClause}
+                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause} ${marcaItemClause}
                 GROUP BY 1
                 ORDER BY total DESC LIMIT 1
             `, [tenantId, start, end, ...allExtraParams]) : db.query(`
                 SELECT COALESCE(NULLIF(TRIM(vd.nome), ''), 'Vendedor ' || COALESCE(v.vendedor_id_firebird::text, '?')) AS nome, 
                        SUM(v.valor_total - COALESCE(v.valor_desconto, 0)) AS total
                 FROM dash_vendas v
+                ${cidadeJoin}
                 LEFT JOIN dash_vendedores vd ON vd.id_firebird = v.vendedor_id_firebird AND vd.tenant_id = v.tenant_id
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-                  ${salesFilter} ${df.clause} ${vf.clause}
+                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
                 GROUP BY 1
                 ORDER BY total DESC LIMIT 1
-            `, [tenantId, start, end, ...allExtraParams]),
+            `, [tenantId, start, end, ...baseExtraParams]),
 
-            // Top Cliente
+            // Top Cliente (removido c.razao_social inexistente no schema dash_clientes)
             hasMarcaFilter ? db.query(`
-                SELECT COALESCE(NULLIF(TRIM(c.nome), ''), NULLIF(TRIM(c.razao_social), ''), 'Consumidor Final') AS nome, 
+                SELECT COALESCE(NULLIF(TRIM(c.nome), ''), 'Consumidor Final') AS nome, 
                        SUM((CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))) AS total
                 FROM dash_vendas v
                 JOIN dash_vendas_itens vi ON vi.venda_id_firebird = v.id_firebird AND vi.tenant_id = v.tenant_id
@@ -383,31 +466,32 @@ router.get('/visao-estrategica', async (req, res, next) => {
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-                  ${salesFilter} ${df.clause} ${vf.clause} ${marcaItemClause}
+                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause} ${marcaItemClause}
                 GROUP BY 1
                 ORDER BY total DESC LIMIT 1
             `, [tenantId, start, end, ...allExtraParams]) : db.query(`
-                SELECT COALESCE(NULLIF(TRIM(c.nome), ''), NULLIF(TRIM(c.razao_social), ''), 'Consumidor Final') AS nome, 
+                SELECT COALESCE(NULLIF(TRIM(c.nome), ''), 'Consumidor Final') AS nome, 
                        SUM(v.valor_total - COALESCE(v.valor_desconto, 0)) AS total
                 FROM dash_vendas v
                 LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-                  ${salesFilter} ${df.clause} ${vf.clause}
+                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
                 GROUP BY 1
                 ORDER BY total DESC LIMIT 1
-            `, [tenantId, start, end, ...allExtraParams]),
+            `, [tenantId, start, end, ...baseExtraParams]),
 
             // Top Marca
             db.query(`
                 WITH vf AS (
                     SELECT v.id_firebird, v.tenant_id, v.valor_total, v.valor_desconto
                     FROM dash_vendas v
+                    ${cidadeJoin}
                     WHERE v.tenant_id = $1
                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                      ${salesFilter} ${df.clause} ${vf.clause}
+                      ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
                 )
                 SELECT COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA') AS nome, 
                        SUM(COALESCE((CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)), 0)) AS total
@@ -431,7 +515,7 @@ router.get('/visao-estrategica', async (req, res, next) => {
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-                  ${salesFilter} ${df.clause} ${vf.clause} ${marcaItemClause}
+                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause} ${marcaItemClause}
                 GROUP BY 1 ORDER BY total DESC LIMIT 1
             `, [tenantId, start, end, ...allExtraParams]) : db.query(`
                 SELECT COALESCE(NULLIF(TRIM(c.cidade), ''), 'NÃO INFORMADA') AS nome, 
@@ -441,25 +525,26 @@ router.get('/visao-estrategica', async (req, res, next) => {
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-                  ${salesFilter} ${df.clause} ${vf.clause}
+                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
                 GROUP BY 1 ORDER BY total DESC LIMIT 1
-            `, [tenantId, start, end, ...allExtraParams]),
+            `, [tenantId, start, end, ...baseExtraParams]),
 
             // Total de clientes ativos na base
             db.query(`SELECT COUNT(*) AS total FROM dash_clientes WHERE tenant_id = $1 AND ativo = true`, [tenantId])
         ]);
 
-        const faturamentoAtual = parseFloat(vAtual.rows[0]?.total || 0);
+        // Faturamento líquido em TODOS os 6 períodos (abatendo dash_devolucoes igualmente ao /overview e /bi/goals/summary)
+        const faturamentoAtual = parseFloat(vAtual.rows[0]?.total || 0) - parseFloat(dAtual.rows[0]?.total || 0);
         const qtdPedidos = parseInt(vAtual.rows[0]?.qtd_pedidos || 0, 10);
         const clientesAtivos = parseInt(vAtual.rows[0]?.clientes_unicos || 0, 10);
         const totalClientesBase = parseInt(totalClientsBaseRes.rows[0]?.total || 0, 10);
         const ticketMedio = qtdPedidos > 0 ? faturamentoAtual / qtdPedidos : 0;
 
-        const faturamentoMesAnterior = parseFloat(vPrevPeriod.rows[0]?.total || 0);
-        const faturamentoMesmoMesAnoAnt = parseFloat(vSameMonthPrevYear.rows[0]?.total || 0);
-        const ytdAtual = parseFloat(vYtdCurrent.rows[0]?.total || 0);
-        const ytdAnterior = parseFloat(vYtdPrev.rows[0]?.total || 0);
-        const totalAnoAnterior12m = parseFloat(vPrevYearFull.rows[0]?.total || 0);
+        const faturamentoMesAnterior = parseFloat(vPrevPeriod.rows[0]?.total || 0) - parseFloat(dPrevPeriod.rows[0]?.total || 0);
+        const faturamentoMesmoMesAnoAnt = parseFloat(vSameMonthPrevYear.rows[0]?.total || 0) - parseFloat(dSameMonthPrevYear.rows[0]?.total || 0);
+        const ytdAtual = parseFloat(vYtdCurrent.rows[0]?.total || 0) - parseFloat(dYtdCurrent.rows[0]?.total || 0);
+        const ytdAnterior = parseFloat(vYtdPrev.rows[0]?.total || 0) - parseFloat(dYtdPrev.rows[0]?.total || 0);
+        const totalAnoAnterior12m = parseFloat(vPrevYearFull.rows[0]?.total || 0) - parseFloat(dPrevYearFull.rows[0]?.total || 0);
 
         // Crescimentos
         const crescMesAnterior = faturamentoMesAnterior > 0 ? ((faturamentoAtual - faturamentoMesAnterior) / faturamentoMesAnterior) * 100 : 0;

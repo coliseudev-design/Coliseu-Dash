@@ -5,7 +5,7 @@ const router = express.Router();
 const db = require('../db/postgres');
 const { getPeriodRange } = require('../utils/period');
 const cfopUtil = require('../utils/cfop');
-const { buildVendedorFilter, buildDeptoFilter } = require('./filiais');
+const { buildVendedorFilter, buildDeptoFilter, buildCidadeFilter, buildMarcaFilter } = require('./filiais');
 
 // GET /api/vendas/faturadas?period=today
 router.get('/faturadas', async (req, res, next) => {
@@ -14,6 +14,8 @@ router.get('/faturadas', async (req, res, next) => {
         const tenantId = req.tenant.id;
         const vendedorId = req.query.vendedor_id;
         const deptoId = req.query.depto_id;
+        const cidade = req.query.cidade;
+        const marca = req.query.marca;
         const { start_date, end_date } = req.query;
 
         const store = db.dbContext.getStore();
@@ -23,30 +25,143 @@ router.get('/faturadas', async (req, res, next) => {
 
         const salesFilter = cfopUtil.getSalesFilterClause('v');
         const df = buildDeptoFilter(deptoId, 4, 'v');
-        const vf = buildVendedorFilter(vendedorId, 4 + df.params.length, 'v', req.user?.allowedSellers);
+        let nextIdx = 4 + df.params.length;
+        const vf = buildVendedorFilter(vendedorId, nextIdx, 'v', req.user?.allowedSellers);
+        nextIdx += vf.params.length;
+        const cf = buildCidadeFilter(cidade, nextIdx, 'c');
+        nextIdx += cf.params.length;
+        const mf = buildMarcaFilter(marca, nextIdx, 'vi', 'p');
+        nextIdx += mf.params.length;
 
-        const { rows } = await db.query(`
+        const hasMarcaFilter = Boolean(mf.clause);
+        const cidadeJoin = cf.clause
+            ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id'
+            : '';
+
+        const salesParams = [tenantId, start, end, ...df.params, ...vf.params, ...cf.params, ...mf.params];
+
+        // Query de vendas líquidas (com rateio proporcional de desconto do cabeçalho quando filtrado por marca)
+        const salesSql = hasMarcaFilter ? `
+            WITH vf AS MATERIALIZED (
+                SELECT
+                    v.id_firebird,
+                    v.tenant_id,
+                    v.valor_total,
+                    (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq,
+                    TO_CHAR(COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda), 'YYYY-MM-DD') AS data
+                FROM dash_vendas v
+                ${cidadeJoin}
+                WHERE v.tenant_id = $1
+                  AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                  AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                  ${salesFilter}
+                  ${df.clause}
+                  ${vf.clause}
+                  ${cf.clause}
+            ),
+            itens_prorated AS (
+                SELECT
+                    vf.id_firebird,
+                    vf.data,
+                    vi.marca,
+                    p.marca AS prod_marca,
+                    CASE
+                        WHEN SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird) > 0 THEN
+                            vf.valor_liq * (
+                                (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) /
+                                SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird)
+                            )
+                        ELSE
+                            (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))
+                    END AS valor_rateado
+                FROM dash_vendas_itens vi
+                JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
+                WHERE vi.tenant_id = $1
+            )
+            SELECT
+                ip.data,
+                COALESCE(SUM(ip.valor_rateado), 0) AS total,
+                COUNT(DISTINCT ip.id_firebird) AS quantidade
+            FROM itens_prorated ip
+            WHERE 1=1 ${mf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.marca\b/g, 'ip.prod_marca')}
+            GROUP BY ip.data
+            ORDER BY ip.data
+        ` : `
             SELECT 
                 TO_CHAR(COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda), 'YYYY-MM-DD') AS data,
                 SUM(v.valor_total - COALESCE(v.valor_desconto, 0)) AS total,
                 COUNT(*) AS quantidade
             FROM dash_vendas v
+            ${cidadeJoin}
             WHERE v.tenant_id = $1 
               AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
               AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
               ${salesFilter}
               ${df.clause}
               ${vf.clause}
+              ${cf.clause}
             GROUP BY TO_CHAR(COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda), 'YYYY-MM-DD')
             ORDER BY data
-        `, [tenantId, start, end, ...df.params, ...vf.params]);
+        `;
 
-        // Retorna numbers para o frontend em total e quantidade
-        const formatted = rows.map(r => ({
-            data: r.data,
-            total: parseFloat(r.total),
-            quantidade: parseInt(r.quantidade, 10)
-        }));
+        // Query de devoluções diárias para paridade 100% com Visão Estratégica (/estatisticas/overview)
+        const dfDev = buildDeptoFilter(deptoId, 4, 'v2');
+        let devIdx = 4 + dfDev.params.length;
+        const vfDev = buildVendedorFilter(vendedorId, devIdx, 'v2', req.user?.allowedSellers);
+        devIdx += vfDev.params.length;
+        const cfDev = buildCidadeFilter(cidade, devIdx, 'c2');
+        devIdx += cfDev.params.length;
+        const mfDev = buildMarcaFilter(marca, devIdx, 'p2', 'p2');
+        const devParams = [tenantId, start, end, ...dfDev.params, ...vfDev.params, ...cfDev.params, ...mfDev.params];
+
+        const devSql = `
+            SELECT
+                TO_CHAR(d.data_devolucao, 'YYYY-MM-DD') AS data,
+                COALESCE(SUM(d.valor), 0) AS total
+            FROM dash_devolucoes d
+            LEFT JOIN dash_vendas v2 ON v2.id_firebird = d.venda_id_firebird AND v2.tenant_id = d.tenant_id
+            ${cfDev.clause ? 'LEFT JOIN dash_clientes c2 ON c2.id_firebird = v2.cliente_id_firebird AND c2.tenant_id = v2.tenant_id' : ''}
+            ${mfDev.clause ? 'LEFT JOIN dash_produtos p2 ON p2.id_firebird = d.produto_id_firebird AND p2.tenant_id = d.tenant_id' : ''}
+            WHERE d.tenant_id = $1
+              AND d.data_devolucao >= $2
+              AND d.data_devolucao <= $3
+              ${dfDev.clause}
+              ${vfDev.clause}
+              ${cfDev.clause}
+              ${mfDev.clause}
+              ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+            GROUP BY TO_CHAR(d.data_devolucao, 'YYYY-MM-DD')
+        `;
+
+        const [{ rows }, { rows: devRows }] = await Promise.all([
+            db.query(salesSql, salesParams),
+            db.query(devSql, devParams)
+        ]);
+
+        const dayMap = new Map();
+        for (const r of rows) {
+            dayMap.set(r.data, {
+                data: r.data,
+                total: parseFloat(r.total || 0),
+                quantidade: parseInt(r.quantidade, 10) || 0
+            });
+        }
+        for (const d of devRows) {
+            const devVal = parseFloat(d.total || 0);
+            if (!devVal) continue;
+            const entry = dayMap.get(d.data) || { data: d.data, total: 0, quantidade: 0 };
+            entry.total = entry.total - devVal;
+            dayMap.set(d.data, entry);
+        }
+
+        const formatted = Array.from(dayMap.values())
+            .sort((a, b) => a.data.localeCompare(b.data))
+            .map(r => ({
+                data: r.data,
+                total: Math.round(r.total * 100) / 100,
+                quantidade: r.quantidade
+            }));
 
         res.json({ period: { start, end, label: period }, data: formatted });
     } catch (err) {

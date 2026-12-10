@@ -140,9 +140,9 @@ export default function ProfitabilityDashboard() {
               onChange={(e) => setYear(Number(e.target.value))}
               className="bi-select appearance-none pr-7 w-20"
             >
-              <option value={2026}>2026</option>
-              <option value={2025}>2025</option>
-              <option value={2024}>2024</option>
+              {[new Date().getFullYear() + 1, new Date().getFullYear(), new Date().getFullYear() - 1, new Date().getFullYear() - 2].map((y) => (
+                <option key={y} value={y}>{y}</option>
+              ))}
             </select>
             <ChevronDown size={13} className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
           </div>
@@ -208,7 +208,7 @@ export default function ProfitabilityDashboard() {
           >
             {formatCurrency(overview.faturamento)}
           </div>
-          <div className="text-[10px] text-text-secondary font-semibold">Receita bruta do período</div>
+          <div className="text-[10px] text-text-secondary font-semibold">Receita líquida do período (abatendo devoluções)</div>
         </div>
 
         {/* Card 2: Custo Total */}

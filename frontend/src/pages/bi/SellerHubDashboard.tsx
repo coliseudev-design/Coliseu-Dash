@@ -115,7 +115,7 @@ export default function SellerHubDashboard() {
   const cidadeTopValor = data?.cidade_top_valor || 0;
   const crescimentoPct = data?.crescimento_pct || 0;
   const melhorMes = data?.melhor_mes_12m || { mes: 'N/A', valor: 0 };
-  const metaVendedor = data?.meta_vendedor || 50000;
+  const metaVendedor = Number(data?.meta_vendedor ?? 0);
   const metaAtingimentoPct = metaVendedor > 0 ? (faturamento / metaVendedor) * 100 : 0;
 
   // Orçamentos & Taxa de Conversão (DEM-0029)

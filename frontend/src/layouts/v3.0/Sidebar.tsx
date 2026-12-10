@@ -30,6 +30,7 @@ const MAIN_MODULES: NavModuleItem[] = [
   { to: '/comparativo-vendas', label: 'Análise Comparativa', icon: GitCompare, exact: true, id: 'inicio', color: '#F59E0B' },
   { to: '/bi', label: 'Monitor de Vendas', icon: TrendingUp, exact: true, id: 'bi_sales', color: '#3B82F6' },
   { to: '/hub-vendedor', label: 'Desempenho da Equipe', icon: BadgeCheck, exact: true, id: 'bi_sales', color: '#F97316' },
+  { to: '/bi/goals', label: 'Análise de Metas', icon: Target, exact: true, id: 'bi_goals', color: '#EF4444' },
   { to: '/bi/customer-analytics', label: 'Visão Geral da Carteira', icon: UsersRound, id: 'bi_customer_analytics', color: '#0EA5E9' },
   { to: '/bi/customer', label: 'Cliente 360', icon: Radar, id: 'bi_customer', color: '#14B8A6' },
   { to: '/bi/supplier', label: 'Hub do Fornecedor', icon: Factory, id: 'bi_supplier', color: '#0284C7' },
@@ -104,6 +105,9 @@ export default function Sidebar({ open, onClose, collapsed, onToggleCollapse }: 
     }
     if (moduleId === 'config_parametros') {
       return user?.role === 'admin' || perms.includes('config_parametros') || perms.includes('usuarios')
+    }
+    if (moduleId === 'bi_goals') {
+      return user?.role === 'admin' || perms.includes('bi_goals') || perms.includes('bi_goals_seller') || perms.includes('bi_goals_promoter') || perms.includes('cadastro_metas')
     }
     return perms.includes(moduleId)
   }

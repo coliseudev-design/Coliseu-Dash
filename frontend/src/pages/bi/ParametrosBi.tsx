@@ -2,12 +2,13 @@ import { useState, useEffect, useMemo } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import {
-  SlidersHorizontal, FileCheck2, CheckCircle2, Info, ArrowRight, RefreshCw, ShieldCheck, AlertTriangle, CheckSquare, Square, Save, Layers
+  SlidersHorizontal, FileCheck2, CheckCircle2, Info, ArrowRight, RefreshCw, ShieldCheck, AlertTriangle, CheckSquare, Square, Save, Layers, Target
 } from 'lucide-react'
 import clsx from 'clsx'
 import api from '../../services/api'
 import { formatDateTime, formatBRL, formatNum } from '../../utils/format'
 import { useAuthStore } from '../../store/authStore'
+import ConfiguracaoMarcasMetasTab from '../../components/admin/ConfiguracaoMarcasMetasTab'
 
 interface CfopDisponivelItem {
   cfop: string
@@ -32,6 +33,7 @@ export default function ParametrosBi() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const activeUser = useAuthStore((s) => s.user)
+  const [activeTab, setActiveTab] = useState<'fiscal' | 'marcas_metas'>('fiscal')
   const [feedback, setFeedback] = useState<string | null>(null)
 
   const getUserKey = () => {
@@ -238,6 +240,40 @@ export default function ParametrosBi() {
         </div>
       </div>
 
+      {/* Navegação por Abas: Fiscal & CFOPs | Marcas & Metas */}
+      <div className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-1.5 shadow-[0_2px_10px_rgba(15,23,42,0.03)] w-full sm:w-fit">
+        <button
+          type="button"
+          onClick={() => setActiveTab('fiscal')}
+          className={clsx(
+            'flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer',
+            activeTab === 'fiscal'
+              ? 'bg-slate-900 dark:bg-blue-600 text-white shadow-xs'
+              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+          )}
+        >
+          <FileCheck2 size={15} />
+          <span>Fiscal & CFOPs</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('marcas_metas')}
+          className={clsx(
+            'flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer',
+            activeTab === 'marcas_metas'
+              ? 'bg-emerald-600 text-white shadow-xs'
+              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+          )}
+        >
+          <Target size={15} />
+          <span>Marcas & Metas</span>
+        </button>
+      </div>
+
+      {activeTab === 'marcas_metas' ? (
+        <ConfiguracaoMarcasMetasTab />
+      ) : (
+      <>
       {/* Feedback Toast Inline */}
       {feedback && (
         <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 rounded-2xl px-4 py-3 flex items-center gap-2.5 text-xs sm:text-sm font-medium text-emerald-800 dark:text-emerald-300 animate-in fade-in duration-200">
@@ -375,7 +411,7 @@ export default function ParametrosBi() {
           <div className="flex flex-wrap items-center gap-4 self-start sm:self-auto">
             <button
               type="button"
-              onClick={() => navigate('/bi/usuarios')}
+              onClick={() => navigate('/usuarios')}
               className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 hover:text-blue-600 font-semibold transition-colors cursor-pointer"
             >
               <span>Ver / Definir por Usuário</span>
@@ -593,6 +629,8 @@ export default function ParametrosBi() {
           </table>
         </div>
       </div>
+      </>
+      )}
     </div>
   )
 }

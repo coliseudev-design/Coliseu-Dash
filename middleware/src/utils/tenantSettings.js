@@ -55,6 +55,57 @@ const CFOP_LABELS = {
     '2949': 'Outra entrada de mercadoria ou prestação de serviço não especificado (Interestadual)',
 };
 
+const DEFAULT_REGRAS_MARCAS_METAS = {
+    deduzir_devolucoes_meta: true,
+    descontar_bonificacoes_meta: true,
+    consolidar_meta_por_marca: true,
+    linhas_marcas: {},
+    marcas_excluidas_meta: [],
+};
+
+function normalizeBrandKey(str) {
+    return String(str || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim()
+        .toUpperCase();
+}
+
+function normalizeRegrasMarcasMetas(raw) {
+    const src = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+    const linhasRaw = (src.linhas_marcas && typeof src.linhas_marcas === 'object' && !Array.isArray(src.linhas_marcas))
+        ? src.linhas_marcas
+        : {};
+    const linhas_marcas = {};
+    for (const [k, v] of Object.entries(linhasRaw)) {
+        const cleanKey = String(k || '').trim();
+        const cleanVal = String(v || '').trim();
+        if (cleanKey && cleanVal) {
+            linhas_marcas[cleanKey] = cleanVal;
+        }
+    }
+
+    const excluidasRaw = Array.isArray(src.marcas_excluidas_meta) ? src.marcas_excluidas_meta : [];
+    const seenExcl = new Set();
+    const marcas_excluidas_meta = [];
+    for (const item of excluidasRaw) {
+        const clean = String(item || '').trim();
+        const norm = normalizeBrandKey(clean);
+        if (norm && !seenExcl.has(norm)) {
+            seenExcl.add(norm);
+            marcas_excluidas_meta.push(clean);
+        }
+    }
+
+    return {
+        deduzir_devolucoes_meta: src.deduzir_devolucoes_meta !== undefined ? Boolean(src.deduzir_devolucoes_meta) : true,
+        descontar_bonificacoes_meta: src.descontar_bonificacoes_meta !== undefined ? Boolean(src.descontar_bonificacoes_meta) : true,
+        consolidar_meta_por_marca: src.consolidar_meta_por_marca !== undefined ? Boolean(src.consolidar_meta_por_marca) : true,
+        linhas_marcas,
+        marcas_excluidas_meta,
+    };
+}
+
 function normalizeCfopList(list) {
     if (!Array.isArray(list)) return null;
     const cleaned = Array.from(
@@ -74,10 +125,12 @@ async function ensureSettingsTable() {
             tenant_id UUID PRIMARY KEY,
             somente_vendas_com_nf BOOLEAN NOT NULL DEFAULT FALSE,
             cfops_faturamento JSONB DEFAULT NULL,
+            regras_marcas_metas JSONB DEFAULT NULL,
             updated_at TIMESTAMPTZ DEFAULT NOW(),
             updated_by VARCHAR(200)
         );
         ALTER TABLE dash_configuracoes_tenant ADD COLUMN IF NOT EXISTS cfops_faturamento JSONB DEFAULT NULL;
+        ALTER TABLE dash_configuracoes_tenant ADD COLUMN IF NOT EXISTS regras_marcas_metas JSONB DEFAULT NULL;
         CREATE TABLE IF NOT EXISTS dash_configuracoes_usuario (
             tenant_id UUID NOT NULL,
             user_key VARCHAR(255) NOT NULL,
@@ -349,6 +402,7 @@ async function getTenantSettings(tenantId) {
     const defaultSettings = {
         somente_vendas_com_nf: false,
         cfops_faturamento: null,
+        regras_marcas_metas: normalizeRegrasMarcasMetas(null),
         has_synced_nf: false,
         has_chave_nfe: false,
         has_fiscal_processo9: false,
@@ -378,7 +432,7 @@ async function getTenantSettings(tenantId) {
     try {
         await ensureSettingsTable();
         const { rows } = await db.query(
-            `SELECT somente_vendas_com_nf, cfops_faturamento, updated_at, updated_by
+            `SELECT somente_vendas_com_nf, cfops_faturamento, regras_marcas_metas, updated_at, updated_by
              FROM dash_configuracoes_tenant
              WHERE tenant_id = $1`,
             [tenantId]
@@ -386,16 +440,21 @@ async function getTenantSettings(tenantId) {
 
         const somenteNf = rows.length > 0 ? Boolean(rows[0].somente_vendas_com_nf) : false;
         const cfopsFat = rows.length > 0 ? normalizeCfopList(rows[0].cfops_faturamento) : null;
+        const regrasMarcasMetas = rows.length > 0
+            ? normalizeRegrasMarcasMetas(rows[0].regras_marcas_metas)
+            : normalizeRegrasMarcasMetas(null);
         const baseData = rows.length > 0
             ? {
                 somente_vendas_com_nf: somenteNf,
                 cfops_faturamento: cfopsFat,
+                regras_marcas_metas: regrasMarcasMetas,
                 updated_at: rows[0].updated_at || null,
                 updated_by: rows[0].updated_by || null,
             }
             : {
                 somente_vendas_com_nf: false,
                 cfops_faturamento: null,
+                regras_marcas_metas: normalizeRegrasMarcasMetas(null),
                 updated_at: null,
                 updated_by: null,
             };
@@ -445,17 +504,23 @@ async function updateTenantSettings(tenantId, patch, updatedBy = null) {
         : current.cfops_faturamento;
     const cfopsJson = cfopsFaturamento ? JSON.stringify(cfopsFaturamento) : null;
 
+    const regrasMarcasMetas = patch.regras_marcas_metas !== undefined
+        ? normalizeRegrasMarcasMetas({ ...(current.regras_marcas_metas || {}), ...(patch.regras_marcas_metas || {}) })
+        : normalizeRegrasMarcasMetas(current.regras_marcas_metas);
+    const regrasJson = JSON.stringify(regrasMarcasMetas);
+
     const { rows } = await db.query(
-        `INSERT INTO dash_configuracoes_tenant (tenant_id, somente_vendas_com_nf, cfops_faturamento, updated_at, updated_by)
-         VALUES ($1, $2, $3::jsonb, NOW(), $4)
+        `INSERT INTO dash_configuracoes_tenant (tenant_id, somente_vendas_com_nf, cfops_faturamento, regras_marcas_metas, updated_at, updated_by)
+         VALUES ($1, $2, $3::jsonb, $4::jsonb, NOW(), $5)
          ON CONFLICT (tenant_id)
          DO UPDATE SET
             somente_vendas_com_nf = EXCLUDED.somente_vendas_com_nf,
             cfops_faturamento = EXCLUDED.cfops_faturamento,
+            regras_marcas_metas = EXCLUDED.regras_marcas_metas,
             updated_at = NOW(),
             updated_by = EXCLUDED.updated_by
-         RETURNING somente_vendas_com_nf, cfops_faturamento, updated_at, updated_by`,
-        [tenantId, somenteVendasComNf, cfopsJson, updatedBy]
+         RETURNING somente_vendas_com_nf, cfops_faturamento, regras_marcas_metas, updated_at, updated_by`,
+        [tenantId, somenteVendasComNf, cfopsJson, regrasJson, updatedBy]
     );
 
     // Propaga o parâmetro para tenants irmãos que possuam o mesmo CNPJ matriz em dash_filiais
@@ -473,15 +538,16 @@ async function updateTenantSettings(tenantId, patch, updatedBy = null) {
         for (const sib of siblingRes.rows) {
             if (!sib.tenant_id) continue;
             await db.query(
-                `INSERT INTO dash_configuracoes_tenant (tenant_id, somente_vendas_com_nf, cfops_faturamento, updated_at, updated_by)
-                 VALUES ($1, $2, $3::jsonb, NOW(), $4)
+                `INSERT INTO dash_configuracoes_tenant (tenant_id, somente_vendas_com_nf, cfops_faturamento, regras_marcas_metas, updated_at, updated_by)
+                 VALUES ($1, $2, $3::jsonb, $4::jsonb, NOW(), $5)
                  ON CONFLICT (tenant_id)
                  DO UPDATE SET
                     somente_vendas_com_nf = EXCLUDED.somente_vendas_com_nf,
                     cfops_faturamento = EXCLUDED.cfops_faturamento,
+                    regras_marcas_metas = EXCLUDED.regras_marcas_metas,
                     updated_at = NOW(),
                     updated_by = EXCLUDED.updated_by`,
-                [sib.tenant_id, somenteVendasComNf, cfopsJson, updatedBy]
+                [sib.tenant_id, somenteVendasComNf, cfopsJson, regrasJson, updatedBy]
             );
             invalidateTenantSettingsCache(sib.tenant_id);
             invalidateTenant(sib.tenant_id);
@@ -497,10 +563,12 @@ async function updateTenantSettings(tenantId, patch, updatedBy = null) {
     const { hasSyncedNf, hasChaveNfe, hasFiscalProcesso9 } = await checkTenantNfCoverage(tenantId);
     const somenteNf = Boolean(rows[0]?.somente_vendas_com_nf);
     const savedCfops = normalizeCfopList(rows[0]?.cfops_faturamento);
+    const savedRegras = normalizeRegrasMarcasMetas(rows[0]?.regras_marcas_metas);
 
     const baseData = {
         somente_vendas_com_nf: somenteNf,
         cfops_faturamento: savedCfops,
+        regras_marcas_metas: savedRegras,
         updated_at: rows[0]?.updated_at || new Date().toISOString(),
         updated_by: rows[0]?.updated_by || updatedBy,
     };
@@ -712,7 +780,16 @@ async function updateUserSettings(tenantId, userKey, patch) {
     };
 }
 
+async function getRegrasMarcasMetas(tenantId) {
+    const settings = await getTenantSettings(tenantId);
+    return normalizeRegrasMarcasMetas(settings?.regras_marcas_metas);
+}
+
 module.exports = {
+    DEFAULT_REGRAS_MARCAS_METAS,
+    normalizeBrandKey,
+    normalizeRegrasMarcasMetas,
+    getRegrasMarcasMetas,
     getTenantSettings,
     updateTenantSettings,
     getUserSettings,

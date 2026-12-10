@@ -45,6 +45,7 @@ export default function ModalMetasMarca({
   const [metasType, setMetasType] = useState<'marcas' | 'grupos'>('marcas');
   const [gruposList, setGruposList] = useState<any[]>([]);
   const [metasGrupo, setMetasGrupo] = useState<Record<string, number>>({});
+  const [sellerTotalsByBrand, setSellerTotalsByBrand] = useState<Record<string, number>>({});
   const [searchTerm, setSearchTerm] = useState('');
   const [onlyWithGoals, setOnlyWithGoals] = useState(false);
 
@@ -76,6 +77,11 @@ export default function ModalMetasMarca({
         metasMap[String(m.marca_id)] = parseFloat(m.valor_meta || 0);
       });
       setMetas(metasMap);
+      if (isPromotora && data.seller_totals_by_brand) {
+        setSellerTotalsByBrand(data.seller_totals_by_brand);
+      } else {
+        setSellerTotalsByBrand({});
+      }
     } catch (err) {
       console.error("Error loading existing brand goals", err);
       setMetas({});
@@ -107,7 +113,7 @@ export default function ModalMetasMarca({
     setLoading(true);
     setError(null);
     try {
-      const data = await BIService.getBrandsList();
+      const data = await BIService.getBrandsList({ for_association: true, mes: month, ano: year });
       if (!data || data.length === 0) {
         setError('Nenhuma marca encontrada. Verifique a sincronização de marcas.');
       }
@@ -368,9 +374,24 @@ export default function ModalMetasMarca({
                       filteredMarcas.map(marca => {
                         const key = String(marca.id);
                         const hasValue = (metas[key] || 0) > 0;
+                        const sellerRef = isPromotora ? (sellerTotalsByBrand[key] || 0) : 0;
                         return (
                           <tr key={marca.id} className="border-b border-border/50 hover:bg-bg-secondary/20 transition-colors">
-                            <td className="p-3 text-sm font-medium">{marca.nome}</td>
+                            <td className="p-3 text-sm font-medium">
+                              <div className="flex flex-col gap-0.5">
+                                <span>{marca.nome}</span>
+                                {isPromotora && sellerRef > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleValueChange(marca.id, String(sellerRef))}
+                                    className="w-fit inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-700 dark:text-sky-300 border border-sky-500/20 hover:bg-sky-500/20 transition-colors cursor-pointer"
+                                    title="Clique para copiar o somatório das metas dos vendedores nesta marca"
+                                  >
+                                    Ref. Vendedores: R$ {sellerRef.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
                             <td className="p-3 text-right">
                               <input
                                 type="number"

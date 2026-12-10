@@ -23,6 +23,7 @@ const usuariosRouter = require('./routes/usuarios');
 const gruposRouter = require('./routes/grupos');
 const configuracoesRouter = require('./routes/configuracoes');
 const biRouter = require('./routes/bi');
+const goalsRouter = require('./routes/goals');
 const fiscalRouter = require('./routes/fiscal');
 const { router: filiaisRouter } = require('./routes/filiais');
 const debugRouter = require('./routes/debug');
@@ -86,8 +87,16 @@ app.use('/api', async (req, res, next) => {
         if (req.user && req.tenant) {
             if (req.user.role === 'master' || !req.user.id || !/^\d+$/.test(String(req.user.id))) {
                 req.user.allowedSellers = null;
+                req.user.allowedBrands = null;
+                req.user.is_promotora = false;
             } else {
-                req.user.allowedSellers = await rbac.getUserAllowedSellers(req.user.id, req.tenant.id);
+                const [allowedSellers, brandAccess] = await Promise.all([
+                    rbac.getUserAllowedSellers(req.user.id, req.tenant.id),
+                    rbac.getUserBrandAccess(req.user.id, req.tenant.id),
+                ]);
+                req.user.allowedSellers = allowedSellers;
+                req.user.allowedBrands = brandAccess.brandIds;
+                req.user.is_promotora = brandAccess.isPromotora;
             }
         }
         next();
@@ -110,6 +119,7 @@ app.use('/api/configuracoes', configuracoesRouter);
 app.use('/api/fiscal', fiscalRouter);
 app.use('/api/filiais', filiaisRouter);  // Lista de filiais/departamentos por tenant
 app.use('/api/sync', syncRouter); // Habilita /api/sync/status para o frontend web
+app.use('/api/goals', goalsRouter); // CRUD e gestão completa de metas (vendedores, promotoras, marcas, grupos)
 app.use('/api/bi', biRouter); // Novas rotas de BI
 app.use('/api/debug', debugRouter);
 

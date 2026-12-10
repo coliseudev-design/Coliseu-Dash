@@ -75,25 +75,14 @@ export default function GerenciadorMetas() {
   });
 
   const { data: brandsList = [] } = useQuery<any[]>({
-    queryKey: ['goalsBrands'],
-    queryFn: BIService.getBrandsList
+    queryKey: ['goalsBrands', month, year],
+    queryFn: () => BIService.getBrandsList({ for_association: true, mes: month, ano: year })
   });
 
-  const { data: lojas = [] } = useQuery<any[]>({
-    queryKey: ['goalsLojas'],
-    queryFn: BIService.getLojasList
+  const { data: promoters = [] } = useQuery<any[]>({
+    queryKey: ['goalsPromoters'],
+    queryFn: BIService.getPromotersList
   });
-
-  const { data: usersList = [] } = useQuery<any[]>({
-    queryKey: ['goalsUsers'],
-    queryFn: async () => {
-      const res = await api.get('/usuarios');
-      return res.data;
-    }
-  });
-
-  // Extract promoters from users list
-  const promoters = usersList.filter((u: any) => u.is_promotora === true && u.ativo === true);
 
   // Fetch Product Groups
   const { data: groupsList = [], refetch: refetchGroups } = useQuery<any[]>({
@@ -159,13 +148,21 @@ export default function GerenciadorMetas() {
     });
 
     setLocalValues(map);
-  }, [goalsData, entityType, sellers, brandsList, groupsList, usersList]);
+  }, [goalsData, entityType, sellers, brandsList, groupsList, promoters]);
+
+  const invalidateAllGoalsCaches = () => {
+    queryClient.invalidateQueries({ queryKey: ['goalsList'] });
+    queryClient.invalidateQueries({ queryKey: ['bi', 'goals'] });
+    queryClient.invalidateQueries({ queryKey: ['goals-summary'] });
+    queryClient.invalidateQueries({ queryKey: ['seller-goals-details'] });
+    queryClient.invalidateQueries({ queryKey: ['promotora-goals-details'] });
+  };
 
   // Mutations
   const saveBatchMutation = useMutation({
     mutationFn: BIService.batchUpsertGoals,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['goalsList'] });
+      invalidateAllGoalsCaches();
       alert('Metas em lote salvas com sucesso!');
     },
     onError: (err: any) => {
@@ -176,7 +173,7 @@ export default function GerenciadorMetas() {
   const saveSingleSellerGoalMutation = useMutation({
     mutationFn: BIService.saveSellerGoal,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['goalsList'] });
+      invalidateAllGoalsCaches();
       setBrandModalOpen(false);
       setSelectedEntityForBrands(null);
       alert('Detalhamento de marcas salvo com sucesso!');
@@ -189,7 +186,7 @@ export default function GerenciadorMetas() {
   const saveSinglePromoterGoalMutation = useMutation({
     mutationFn: BIService.savePromotoraGoal,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['goalsList'] });
+      invalidateAllGoalsCaches();
       setBrandModalOpen(false);
       setSelectedEntityForBrands(null);
       alert('Detalhamento de marcas da promotora salvo com sucesso!');
@@ -202,7 +199,7 @@ export default function GerenciadorMetas() {
   const deleteGoalMutation = useMutation({
     mutationFn: BIService.deleteGoal,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['goalsList'] });
+      invalidateAllGoalsCaches();
       alert('Meta removida com sucesso.');
     },
     onError: (err: any) => {
@@ -213,7 +210,7 @@ export default function GerenciadorMetas() {
   const bulkReplicateMutation = useMutation({
     mutationFn: BIService.bulkReplicateGoals,
     onSuccess: (data: any) => {
-      queryClient.invalidateQueries({ queryKey: ['goalsList'] });
+      invalidateAllGoalsCaches();
       setReplicateModalOpen(false);
       alert(data.message || 'Metas replicadas com sucesso!');
     },
@@ -225,7 +222,7 @@ export default function GerenciadorMetas() {
   const zeroGoalsMutation = useMutation({
     mutationFn: BIService.zeroGoals,
     onSuccess: (data: any) => {
-      queryClient.invalidateQueries({ queryKey: ['goalsList'] });
+      invalidateAllGoalsCaches();
       setReplicateModalOpen(false);
       alert(data.message || 'Metas zeradas com sucesso!');
     },
@@ -236,11 +233,10 @@ export default function GerenciadorMetas() {
 
   const copyBrandsMutation = useMutation({
     mutationFn: async (payload: { vendedor_id: number; mes: number; ano: number }) => {
-      const res = await api.post('/goals/copy-brands-next-month', payload);
-      return res.data;
+      return BIService.copyBrandsNextMonth({ ...payload, tipo_meta: metric });
     },
     onSuccess: (data: any) => {
-      queryClient.invalidateQueries({ queryKey: ['goalsList'] });
+      invalidateAllGoalsCaches();
       alert(data.message || 'Metas por marca copiadas com sucesso!');
     },
     onError: (err: any) => {
@@ -283,7 +279,6 @@ export default function GerenciadorMetas() {
     let list: any[] = [];
     if (entityType === 'vendedor') list = sellers;
     else if (entityType === 'marca') list = brandsList;
-    else if (entityType === 'loja') list = lojas;
 
     list.forEach(item => {
       const refId = item.id_firebird || item.id;
@@ -366,8 +361,8 @@ export default function GerenciadorMetas() {
       list = promoters.map(p => ({ id: p.id, nome: p.nome }));
     } else if (entityType === 'marca') {
       list = brandsList.map(b => ({ id: b.id, nome: b.nome }));
-    } else if (entityType === 'loja') {
-      list = lojas.map(l => ({ id: l.id, nome: l.nome }));
+    } else if (entityType === 'grupo') {
+      list = groupsList.map(g => ({ id: g.id, nome: g.nome, itens: g.itens || [] }));
     }
     return list;
   };
@@ -382,8 +377,10 @@ export default function GerenciadorMetas() {
       return {
         id: ent.id,
         nome: ent.nome,
+        itens: ent.itens || [],
+        read_only: false,
         goal_id: existing?.id,
-        detalhado: existing?.detalhado_por_marca || (entityType === 'promotora' && existing),
+        detalhado: existing?.detalhado_por_marca || (entityType === 'promotora' && Boolean(existing)),
         valor: localValues[ent.id] !== undefined ? localValues[ent.id] : (existing?.valor_meta?.toString() || '')
       };
     });
@@ -585,25 +582,53 @@ export default function GerenciadorMetas() {
           </div>
 
           {/* Entity Tabs */}
-          <div className="flex items-center gap-3">
-            <span className="text-text-secondary text-xs uppercase font-bold tracking-wider">Módulo:</span>
-            <div className="flex bg-bg-secondary border border-border rounded-xl p-1 gap-1 w-full sm:w-auto">
-              {allowedTabs.map(type => (
-                <button
-                  key={type}
-                  onClick={() => {
-                    setEntityType(type);
-                    setSearchTerm(''); // Clear search on tab switch
-                  }}
-                  className={`flex-1 sm:flex-initial px-4 py-1.5 text-xs font-semibold rounded-lg capitalize transition-all ${
-                    entityType === type
-                      ? 'bg-bg-primary text-text-primary shadow-sm border border-border/60'
-                      : 'text-text-secondary hover:text-text-primary'
-                  }`}
-                >
-                  {type === 'grupo' ? 'Grupo' : type === 'promotora' ? 'Promotoras' : type === 'marca' ? 'Marcas' : 'Vendedores'}
-                </button>
-              ))}
+          <div className="flex flex-wrap items-center gap-3">
+            {entityType !== 'grupo' && entityType !== 'promotora' && (
+              <div className="flex items-center gap-2">
+                <span className="text-text-secondary text-xs uppercase font-bold tracking-wider">Métrica:</span>
+                <div className="flex bg-bg-secondary border border-border rounded-xl p-1 gap-1">
+                  {([
+                    { id: 'faturamento', label: 'Faturamento' },
+                    { id: 'pedidos', label: 'Pedidos' },
+                    { id: 'ticket', label: 'Ticket Médio' },
+                  ] as const).map(m => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setMetric(m.id)}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
+                        metric === m.id
+                          ? 'bg-bg-primary text-text-primary shadow-sm border border-border/60'
+                          : 'text-text-secondary hover:text-text-primary'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center gap-2">
+              <span className="text-text-secondary text-xs uppercase font-bold tracking-wider">Módulo:</span>
+              <div className="flex bg-bg-secondary border border-border rounded-xl p-1 gap-1 w-full sm:w-auto">
+                {allowedTabs.map(type => (
+                  <button
+                    key={type}
+                    onClick={() => {
+                      setEntityType(type);
+                      setSearchTerm(''); // Clear search on tab switch
+                    }}
+                    className={`flex-1 sm:flex-initial px-3.5 py-1.5 text-xs font-semibold rounded-lg capitalize transition-all cursor-pointer ${
+                      entityType === type
+                        ? 'bg-bg-primary text-text-primary shadow-sm border border-border/60'
+                        : 'text-text-secondary hover:text-text-primary'
+                    }`}
+                  >
+                    {type === 'grupo' ? 'Grupos de Produtos' : type === 'promotora' ? 'Promotoras' : type === 'marca' ? 'Marcas' : 'Vendedores'}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>
@@ -790,10 +815,20 @@ export default function GerenciadorMetas() {
                               {entityType === 'vendedor' && item.goal_id && (
                                 <button
                                   onClick={() => handleCopyBrandsNextMonth(item.id, item.nome)}
-                                  className="p-1.5 text-brand-600 hover:bg-brand-50 dark:hover:bg-brand-950/20 rounded-lg transition-colors"
+                                  className="p-1.5 text-brand-600 hover:bg-brand-50 dark:hover:bg-brand-950/20 rounded-lg transition-colors cursor-pointer"
                                   title="Copiar marcas para o próximo mês"
                                 >
                                   <Copy size={15} />
+                                </button>
+                              )}
+
+                              {entityType !== 'promotora' && item.goal_id && (
+                                <button
+                                  onClick={() => handleDeleteGoal(item.goal_id!)}
+                                  className="p-1.5 text-red-500 hover:bg-red-50 dark:hover:bg-red-950/20 rounded-lg transition-colors cursor-pointer"
+                                  title="Remover meta"
+                                >
+                                  <Trash2 size={15} />
                                 </button>
                               )}
                             </>

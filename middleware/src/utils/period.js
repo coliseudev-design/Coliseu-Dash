@@ -87,6 +87,7 @@ function getPeriodRange(period, startDate, endDate, anchorDate) {
             end.setUTCHours(23, 59, 59, 999);
             break;
         case 'thisMonth':
+        case 'currentMonth':
         case 'MES_ATUAL':
         case '1m':
             start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0));
@@ -130,6 +131,7 @@ function getPeriodRange(period, startDate, endDate, anchorDate) {
             end.setUTCHours(23, 59, 59, 999);
             break;
         case '30d':
+        case 'last30':
             start.setUTCDate(start.getUTCDate() - 30);
             start.setUTCHours(0, 0, 0, 0);
             end.setUTCHours(23, 59, 59, 999);

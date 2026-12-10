@@ -69,7 +69,7 @@ export default function ModalCadastroGrupo({
   const loadMarcas = async () => {
     setLoading(true);
     try {
-      const data = await BIService.getBrandsList();
+      const data = await BIService.getBrandsList({ for_association: true });
       setMarcas(data || []);
     } catch (err) {
       console.error("Error loading brands", err);

@@ -7,7 +7,7 @@ const jwt = require('jsonwebtoken');
 const db = require('../db/postgres');
 const config = require('../config/env');
 const logger = require('../config/logger');
-const { getUserPermissions } = require('../utils/rbac');
+const { getUserPermissions, getUserAllowedSellers, getUserBrandAccess } = require('../utils/rbac');
 const { requireWebJwt } = require('../middleware/auth');
 const { Pool } = require('pg');
 
@@ -17,6 +17,7 @@ const ALL_SUPERADMIN_PERMISSIONS = [
     'clientes', 'vendas', 'usuarios', 'layout_1', 'layout_2', 'layout_3',
     'bi_seller_hub', 'bi_sales', 'bi_supplier', 'bi_abc', 'bi_finance',
     'bi_customer', 'bi_comparative', 'bi_customer_analytics', 'bi_goals',
+    'bi_goals_seller', 'bi_goals_promoter',
     'bi_heatmap', 'bi_ai_insights', 'bi_hub', 'bi_compras', 'bi_compras_ia',
     'bi_fiscal', 'config_parametros',
     'cadastro_metas', 'reset_senha', 'usuarios_criar', 'usuarios_status',
@@ -167,7 +168,8 @@ router.post('/login', async (req, res) => {
 
         // Buscar usuário localmente (prioriza registros ativos e mais recentes caso haja múltiplos tenants)
         const query = `
-            SELECT id, tenant_id, email, nome, role, ativo, senha_hash, permissions, versao, precisa_trocar_senha
+            SELECT id, tenant_id, email, nome, role, ativo, senha_hash, permissions, versao, precisa_trocar_senha,
+                   COALESCE(is_promotora, false) AS is_promotora
             FROM dash_usuarios
             WHERE LOWER(TRIM(email)) = $1
             ORDER BY ativo DESC, id DESC
@@ -324,7 +326,11 @@ router.post('/login', async (req, res) => {
 
         logger.info('[Auth] Login interno bem-sucedido', { email: user.email, tenant: user.tenant_id, version: selectedVersion });
 
-        const permissions = await getUserPermissions(user.id, user.tenant_id);
+        const [permissions, allowedSellers, brandAccess] = await Promise.all([
+            getUserPermissions(user.id, user.tenant_id),
+            getUserAllowedSellers(user.id, user.tenant_id),
+            getUserBrandAccess(user.id, user.tenant_id),
+        ]);
 
         // Filtrar as permissões de layout (layout_1, layout_2, layout_3) com base na licença contratada
         let filteredPermissions = [...permissions];
@@ -348,6 +354,9 @@ router.post('/login', async (req, res) => {
                 permissions: filteredPermissions,
                 versao: selectedVersion,
                 layout_version: selectedVersion,
+                is_promotora: Boolean(user.is_promotora || brandAccess.isPromotora),
+                allowedSellers,
+                allowedBrands: brandAccess.brandIds,
                 available_versions
             }
         });
@@ -377,7 +386,8 @@ router.post('/change-default-password', async (req, res) => {
 
         // Buscar usuário localmente
         const query = `
-            SELECT id, tenant_id, email, nome, role, ativo, senha_hash, permissions, versao, precisa_trocar_senha
+            SELECT id, tenant_id, email, nome, role, ativo, senha_hash, permissions, versao, precisa_trocar_senha,
+                   COALESCE(is_promotora, false) AS is_promotora
             FROM dash_usuarios
             WHERE LOWER(TRIM(email)) = $1
             ORDER BY ativo DESC, id DESC
@@ -712,7 +722,7 @@ router.get('/me', requireWebJwt, async (req, res) => {
         const tenantId = req.tenant.id;
 
         const { rows } = await db.query(
-            'SELECT id, tenant_id, email, nome, role, versao, grupo_id FROM dash_usuarios WHERE id = $1 AND tenant_id = $2',
+            'SELECT id, tenant_id, email, nome, role, versao, grupo_id, COALESCE(is_promotora, false) AS is_promotora FROM dash_usuarios WHERE id = $1 AND tenant_id = $2',
             [userId, tenantId]
         );
 
@@ -722,7 +732,11 @@ router.get('/me', requireWebJwt, async (req, res) => {
 
         const user = rows[0];
         user.versao = normalizeLayoutVersion(user.versao);
-        const permissions = await getUserPermissions(user.id, user.tenant_id);
+        const [permissions, allowedSellers, brandAccess] = await Promise.all([
+            getUserPermissions(user.id, user.tenant_id),
+            getUserAllowedSellers(user.id, user.tenant_id),
+            getUserBrandAccess(user.id, user.tenant_id),
+        ]);
 
         // Buscar licença no Identity Server para filtrar versões
         let licensedVersions = [];
@@ -800,6 +814,9 @@ router.get('/me', requireWebJwt, async (req, res) => {
                 versao: user.versao,
                 layout_version: user.versao,
                 grupo_id: user.grupo_id,
+                is_promotora: Boolean(user.is_promotora || brandAccess.isPromotora),
+                allowedSellers,
+                allowedBrands: brandAccess.brandIds,
                 available_versions
             }
         });

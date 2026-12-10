@@ -4,12 +4,14 @@ const db = require('../db/postgres');
 
 const permissionsCache = new Map();
 const allowedSellersCache = new Map();
+const allowedBrandsCache = new Map();
 const RBAC_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutos
 
 function invalidateRbacCache(tenantId = null) {
     if (!tenantId) {
         permissionsCache.clear();
         allowedSellersCache.clear();
+        allowedBrandsCache.clear();
         return;
     }
     for (const key of permissionsCache.keys()) {
@@ -17,6 +19,9 @@ function invalidateRbacCache(tenantId = null) {
     }
     for (const key of allowedSellersCache.keys()) {
         if (key.startsWith(`${tenantId}:`)) allowedSellersCache.delete(key);
+    }
+    for (const key of allowedBrandsCache.keys()) {
+        if (key.startsWith(`${tenantId}:`)) allowedBrandsCache.delete(key);
     }
 }
 
@@ -49,7 +54,8 @@ async function getUserPermissions(userId, tenantId) {
         'usuarios_criar', 'usuarios_grupos', 'usuarios_filiais', 'usuarios_status', 'usuarios_versao',
         'reset_senha', 'cadastro_metas', 'layout_1', 'layout_2', 'layout_3',
         'bi_sales', 'bi_hub', 'bi_supplier', 'bi_abc', 'bi_finance', 'bi_customer', 
-        'bi_comparative', 'bi_customer_analytics', 'bi_goals', 'bi_heatmap', 'bi_ai_insights',
+        'bi_comparative', 'bi_customer_analytics', 'bi_goals', 'bi_goals_seller', 'bi_goals_promoter',
+        'bi_heatmap', 'bi_ai_insights',
         'bi_compras', 'bi_compras_ia', 'bi_seller_hub', 'bi_fiscal', 'config_parametros'
     ];
 
@@ -185,8 +191,60 @@ async function getUserAllowedSellers(userId, tenantId) {
     return allowed;
 }
 
+/**
+ * Recupera o isolamento de marcas para usuários com perfil Promotora (is_promotora = true).
+ * Retorna null quando não há restrição de marca (master/admin/usuário comum).
+ * Quando is_promotora = true, retorna array de marca_id permitidos (fail-closed: [] se nenhuma vinculada).
+ * @param {number|string} userId
+ * @param {string} tenantId
+ * @returns {Promise<{ isPromotora: boolean, brandIds: number[] | null }>}
+ */
+async function getUserBrandAccess(userId, tenantId) {
+    if (!userId || userId === '00000000-0000-0000-0000-000000000000' || !/^\d+$/.test(String(userId))) {
+        return { isPromotora: false, brandIds: null };
+    }
+
+    const cacheKey = `${tenantId}:${userId}`;
+    const cached = allowedBrandsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+        return cached.data;
+    }
+
+    try {
+        const userRes = await db.query(
+            'SELECT id, role, COALESCE(is_promotora, false) AS is_promotora FROM dash_usuarios WHERE id = $1 AND tenant_id = $2',
+            [userId, tenantId]
+        );
+        if (userRes.rowCount === 0) {
+            return { isPromotora: false, brandIds: [] };
+        }
+        const user = userRes.rows[0];
+        const isPromotora = Boolean(user.is_promotora);
+        if (user.role === 'master' || !isPromotora) {
+            const res = { isPromotora, brandIds: null };
+            allowedBrandsCache.set(cacheKey, { data: res, expiresAt: Date.now() + RBAC_CACHE_TTL_MS });
+            return res;
+        }
+
+        const brandsRes = await db.query(
+            `SELECT DISTINCT marca_id FROM dash_usuario_marcas WHERE usuario_id = $1 AND tenant_id = $2`,
+            [userId, tenantId]
+        );
+        const brandIds = brandsRes.rows
+            .map(r => parseInt(r.marca_id, 10))
+            .filter(Number.isFinite);
+        const res = { isPromotora: true, brandIds };
+        allowedBrandsCache.set(cacheKey, { data: res, expiresAt: Date.now() + RBAC_CACHE_TTL_MS });
+        return res;
+    } catch (err) {
+        // Caso colunas/tabelas ainda estejam em migração no boot, não derruba a requisição
+        return { isPromotora: false, brandIds: null };
+    }
+}
+
 module.exports = {
     getUserPermissions,
     getUserAllowedSellers,
+    getUserBrandAccess,
     invalidateRbacCache
 };

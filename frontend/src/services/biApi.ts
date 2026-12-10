@@ -5,7 +5,7 @@ import { Radar360Response, CustomerAnalyticsResponse } from '../types/customer.t
 import { FinancialDashboardResponse } from '../types/financial.types';
 import { SupplierAnalyticsResponse } from '../types/supplier.types';
 import { ComparativeAnalysisResponse } from '../types/comparative.types';
-import { GoalsResponse } from '../types/goals.types';
+import { GoalsResponse, MonthlyGoalDetail, SellerBrandProductRow, MarcasMetasConfigResponse, RegrasMarcasMetas } from '../types/goals.types';
 
 export const BIService = {
   // Inteligência de Vendas
@@ -106,6 +106,16 @@ export const BIService = {
     return data.data || data;
   },
 
+  // Seletores auxiliares (Vendedores e Cidades — usado por Análise de Rentabilidade)
+  getSellers: async (): Promise<{ data: Array<{ id: number; nome: string }> }> => {
+    const { data } = await api.get('/goals/sellers');
+    return { data: Array.isArray(data) ? data : (data?.data || []) };
+  },
+  getCities: async (): Promise<{ data: Array<{ nome: string; cidade?: string }> }> => {
+    const { data } = await api.get('/ranking/cidades', { params: { period: 'last12m', limit: 200 } });
+    return data?.data ? data : { data: Array.isArray(data) ? data : [] };
+  },
+
   // Análise de Metas
   getGoals: async (filter: BiPeriodFilter): Promise<GoalsResponse> => {
     const { data } = await api.get<BiApiResponse<any>>('/bi/goals/summary', { params: filter });
@@ -118,17 +128,24 @@ export const BIService = {
     return data;
   },
 
-  getSellerGoalsDetails: async (vendedorId: number, ano: number): Promise<any[]> => {
-    const { data } = await api.get<any[]>(`/bi/goals/seller-details`, { params: { vendedor_id: vendedorId, ano } });
+  getSellerGoalsDetails: async (vendedorId: number, ano: number, deptoId?: number): Promise<MonthlyGoalDetail[]> => {
+    const { data } = await api.get<MonthlyGoalDetail[]>(`/bi/goals/seller-details`, {
+      params: { vendedor_id: vendedorId, ano, depto_id: deptoId }
+    });
     return data;
   },
-  getPromotoraGoalsDetails: async (promotoraId: number, ano: number, params?: { vendedor_id?: number; marca_nome?: string }): Promise<any[]> => {
-    const { data } = await api.get<any[]>(`/bi/goals/promotora-details`, { 
+  getPromotoraGoalsDetails: async (
+    promotoraId: number,
+    ano: number,
+    params?: { vendedor_id?: number; marca_nome?: string; depto_id?: number }
+  ): Promise<MonthlyGoalDetail[]> => {
+    const { data } = await api.get<MonthlyGoalDetail[]>(`/bi/goals/promotora-details`, { 
       params: { 
         promotora_id: promotoraId, 
         ano,
         vendedor_id: params?.vendedor_id,
-        marca_nome: params?.marca_nome
+        marca_nome: params?.marca_nome,
+        depto_id: params?.depto_id,
       } 
     });
     return data;
@@ -151,6 +168,7 @@ export const BIService = {
     return data;
   },
   savePromotoraGoal: async (payload: {
+    promotora_id?: number;
     vendedor_id: number;
     mes: number;
     ano: number;
@@ -187,6 +205,10 @@ export const BIService = {
     const { data } = await api.post('/goals/bulk-replicate', payload);
     return data;
   },
+  copyBrandsNextMonth: async (payload: { vendedor_id: number; mes: number; ano: number; tipo_meta?: string }) => {
+    const { data } = await api.post('/goals/copy-brands-next-month', payload);
+    return data;
+  },
   zeroGoals: async (payload: any) => {
     const { data } = await api.post('/goals/zero', payload);
     return data;
@@ -203,12 +225,16 @@ export const BIService = {
     const { data } = await api.delete(`/goals/${id}`);
     return data;
   },
-  getBrandsList: async () => {
-    const { data } = await api.get('/goals/brands');
+  getBrandsList: async (params?: { include_excluded?: boolean; for_association?: boolean; mes?: number; ano?: number }) => {
+    const { data } = await api.get('/goals/brands', { params });
     return data;
   },
   getSellersList: async () => {
     const { data } = await api.get('/goals/sellers');
+    return data;
+  },
+  getPromotersList: async () => {
+    const { data } = await api.get('/goals/promoters');
     return data;
   },
   getLojasList: async () => {
@@ -235,8 +261,32 @@ export const BIService = {
     const { data } = await api.get(`/goals/promotora-groups/${promotoraId}`, { params });
     return data;
   },
-  getSellerBrandProducts: async (vendedorId: number, brandName: string, mes: number, ano: number): Promise<any[]> => {
-    const { data } = await api.get('/goals/seller-brand-products', { params: { vendedor_id: vendedorId, brand: brandName, mes, ano } });
+  getSellerBrandProducts: async (
+    vendedorId: number | null,
+    brandName: string,
+    mes: number,
+    ano: number,
+    grupoId?: number | null
+  ): Promise<SellerBrandProductRow[]> => {
+    const { data } = await api.get<SellerBrandProductRow[]>('/goals/seller-brand-products', {
+      params: {
+        vendedor_id: vendedorId ?? undefined,
+        brand: brandName || undefined,
+        grupo_id: grupoId ?? undefined,
+        mes,
+        ano,
+      }
+    });
+    return data;
+  },
+
+  // Configurações Administrativas: Marcas & Metas
+  getMarcasMetasConfig: async (): Promise<MarcasMetasConfigResponse> => {
+    const { data } = await api.get<MarcasMetasConfigResponse>('/configuracoes/marcas-metas');
+    return data;
+  },
+  saveMarcasMetasConfig: async (payload: RegrasMarcasMetas) => {
+    const { data } = await api.put('/configuracoes/marcas-metas', payload);
     return data;
   },
 

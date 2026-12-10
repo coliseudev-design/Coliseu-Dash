@@ -32,6 +32,13 @@ export default function ProtectedRoute({ permission, children }: ProtectedRouteP
     return children;
   }
 
+  if (
+    permission === 'bi_goals' &&
+    (user.role === 'admin' || userPermissions.includes('bi_goals_seller') || userPermissions.includes('bi_goals_promoter') || userPermissions.includes('cadastro_metas'))
+  ) {
+    return children;
+  }
+
   // Se não tiver permissão, redireciona para acesso negado
   return <Navigate to="/acesso-negado" replace />
 }

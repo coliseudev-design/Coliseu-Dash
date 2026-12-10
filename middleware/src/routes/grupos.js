@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db/postgres');
 const logger = require('../config/logger');
-const { getUserPermissions } = require('../utils/rbac');
+const { getUserPermissions, invalidateRbacCache } = require('../utils/rbac');
 
 // Administradores do tenant (ou master) ou usuários com permissão de grupos
 const requireAdmin = async (req, res, next) => {
@@ -234,6 +234,7 @@ router.put('/:id/permissions', requireAdmin, async (req, res) => {
             }
         }
 
+        invalidateRbacCache(tenantId);
         res.json({ message: 'Permissões atualizadas com sucesso' });
     } catch (err) {
         logger.error('[Grupos] Erro ao atualizar permissões', err);

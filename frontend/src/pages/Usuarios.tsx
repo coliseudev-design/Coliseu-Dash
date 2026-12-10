@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import api from '../services/api'
 import DataTable from '../components/DataTable'
-import { Shield, UserPlus, CheckCircle, XCircle, Lock, Building2, KeyRound, ChevronDown } from 'lucide-react'
+import { Shield, UserPlus, CheckCircle, XCircle, Lock, Building2, KeyRound, ChevronDown, Target } from 'lucide-react'
 import { useAuthStore } from '../store/authStore'
 import { useBranch } from '../contexts/BranchContext'
 
@@ -22,6 +22,7 @@ interface UserRow {
   filial_acesso?: string
   grupo_id?: number | null
   grupos?: { id: number, nome: string, versao: string }[]
+  is_promotora?: boolean
 }
 
 const AVAILABLE_MODULES = [
@@ -210,6 +211,20 @@ export default function Usuarios() {
     },
     onError: (err: any) => {
       alert(err.response?.data?.error || 'Erro ao alterar modo Fiscal/Gerencial do usuário')
+    }
+  })
+
+  const togglePromotora = useMutation({
+    mutationFn: async ({ id, is_promotora }: { id: number, is_promotora: boolean }) => {
+      const res = await api.put(`/usuarios/${id}/promotora`, { is_promotora })
+      return res.data
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['usuarios'] })
+      queryClient.invalidateQueries({ queryKey: ['goalsPromoters'] })
+    },
+    onError: (err: any) => {
+      alert(err.response?.data?.error || 'Erro ao alterar perfil de Promotora')
     }
   })
 
@@ -453,6 +468,26 @@ export default function Usuarios() {
                               </div>
                               <Lock size={12} className="text-text-muted" />
                             </div>
+                          )}
+
+                          {/* Ação 2b: Perfil Promotora */}
+                          {(isMasterOrAdmin || canManageGroups) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenDropdownId(null)
+                                togglePromotora.mutate({ id: r.id, is_promotora: !r.is_promotora })
+                              }}
+                              className="w-full flex items-center justify-between gap-2 px-3.5 py-2 text-xs font-semibold text-text-primary hover:bg-bg-secondary transition-colors cursor-pointer"
+                            >
+                              <div className="flex items-center gap-2.5">
+                                <Target size={15} className={r.is_promotora ? 'text-emerald-500 shrink-0' : 'text-slate-400 shrink-0'} />
+                                <span>{r.is_promotora ? 'Remover Promotora' : 'Definir Promotora'}</span>
+                              </div>
+                              {r.is_promotora && (
+                                <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">ON</span>
+                              )}
+                            </button>
                           )}
 
                           {/* Ação 2: Filiais de Acesso */}

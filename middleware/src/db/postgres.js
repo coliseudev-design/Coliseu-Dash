@@ -1,6 +1,8 @@
 'use strict';
 
 const { Pool } = require('pg');
+const fs = require('fs');
+const path = require('path');
 const { AsyncLocalStorage } = require('async_hooks');
 const config = require('../config/env');
 const logger = require('../config/logger');
@@ -163,8 +165,21 @@ async function checkConnection() {
             ALTER TABLE dash_financeiro ADD COLUMN IF NOT EXISTS centro_custo INTEGER;
             ALTER TABLE dash_financeiro ADD COLUMN IF NOT EXISTS tipo_documento VARCHAR(50);
             ALTER TABLE dash_usuarios ADD COLUMN IF NOT EXISTS precisa_trocar_senha BOOLEAN DEFAULT false;
+            ALTER TABLE dash_usuarios ADD COLUMN IF NOT EXISTS is_promotora BOOLEAN DEFAULT false;
             ALTER TABLE dash_usuarios DROP COLUMN IF EXISTS use_vet_db;
         `);
+
+        // Migration 012: Tabelas de Metas, Promotoras, Grupos de Produtos e Regras de Marcas & Metas
+        try {
+            const mig012Path = path.join(__dirname, 'migrations', '012_metas_e_marcas.sql');
+            if (fs.existsSync(mig012Path)) {
+                const mig012Sql = fs.readFileSync(mig012Path, 'utf8');
+                await pool.query(mig012Sql);
+                logger.info('[DB] Migration 012_metas_e_marcas verificada/aplicada com sucesso.');
+            }
+        } catch (mig012Err) {
+            logger.warn('[DB] Aviso ao aplicar migration 012_metas_e_marcas', { erro: mig012Err.message });
+        }
 
         bootstrapDone = true;
         logger.info('[DB] Bootstrap de colunas verificado com sucesso.');
