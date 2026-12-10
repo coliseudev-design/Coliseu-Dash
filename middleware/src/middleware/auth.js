@@ -148,7 +148,11 @@ async function requireInternalAuth(req, res, next) {
         if (response.status === 200) {
             const data = await response.json();
             if (data.valid) {
-                validationCache.set(cacheKey, { valid: true, expiresAt: Date.now() + CACHE_TTL_MS });
+                validationCache.set(cacheKey, {
+                    valid: true,
+                    expiresAt: Date.now() + CACHE_TTL_MS,
+                    staleUntil: Date.now() + (24 * 60 * 60 * 1000)
+                });
                 req.tenant = { id: tenantId };
                 req.device = { id: 'worker' };
                 return next();
@@ -167,7 +171,20 @@ async function requireInternalAuth(req, res, next) {
         throw new Error(`Identity API retornou status ${response.status}`);
         
     } catch (err) {
-        logger.error('[InternalAuth] Erro ao validar no Identity API. Usando fallback.', { err: err.message, tenantId });
+        logger.warn('[InternalAuth] Indisponibilidade temporária no Identity API.', { err: err.message, tenantId });
+
+        // Stale-while-revalidate: se a chave já estava validada nas últimas 24h, mantém operação durante restart/deploy do Identity
+        if (cached && cached.valid && cached.staleUntil && cached.staleUntil > Date.now()) {
+            logger.info('[InternalAuth] Usando cache stale-while-revalidate válido durante restart do Identity', { tenantId });
+            validationCache.set(cacheKey, {
+                valid: true,
+                expiresAt: Date.now() + (60 * 1000),
+                staleUntil: cached.staleUntil
+            });
+            req.tenant = { id: tenantId };
+            req.device = { id: 'worker' };
+            return next();
+        }
         
         if (internalApiKey && internalKey === internalApiKey) {
             req.tenant = { id: tenantId };
@@ -175,7 +192,8 @@ async function requireInternalAuth(req, res, next) {
             return next();
         }
 
-        return res.status(401).json({ error: 'Falha na comunicação com controle de licenças', code: 'IDENTITY_API_ERROR' });
+        // Retorna 503 (transitório) em vez de 401 para não acionar circuit-breaker de módulo bloqueado no Worker
+        return res.status(503).json({ error: 'Controle de licenças temporariamente indisponível', code: 'IDENTITY_API_UNAVAILABLE' });
     }
 }
 
