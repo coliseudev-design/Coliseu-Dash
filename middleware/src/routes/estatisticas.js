@@ -5,7 +5,7 @@ const router = express.Router();
 const db = require('../db/postgres');
 const { getPeriodRange } = require('../utils/period');
 const { getCache, setCache } = require('../config/cache');
-const { buildDeptoFilter, buildVendedorFilter, buildCidadeFilter, buildMarcaFilter } = require('./filiais');
+const { buildDeptoFilter, buildVendedorFilter, buildCidadeFilter, buildMarcaFilter, getActiveSellerClause } = require('./filiais');
 const cfopUtil = require('../utils/cfop');
 const { getFiscalStockMap } = require('../utils/fiscalStock');
 const { resolvePeriodMetaTotal } = require('../utils/goalsHelper');
@@ -438,7 +438,7 @@ router.get('/visao-estrategica', async (req, res, next) => {
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause} ${marcaItemClause}
+                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause} ${marcaItemClause} ${getActiveSellerClause('vd')}
                 GROUP BY 1
                 ORDER BY total DESC LIMIT 1
             `, [tenantId, start, end, ...allExtraParams]) : db.query(`
@@ -450,7 +450,7 @@ router.get('/visao-estrategica', async (req, res, next) => {
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
+                  ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause} ${getActiveSellerClause('vd')}
                 GROUP BY 1
                 ORDER BY total DESC LIMIT 1
             `, [tenantId, start, end, ...baseExtraParams]),

@@ -4,9 +4,10 @@ import { useNavigate } from 'react-router-dom';
 import {
   Save, Trash2, ChevronLeft, ChevronRight, Copy, RotateCcw, Layers,
   HelpCircle, Search, Target, Percent, Store, Users, Tag, ArrowRight,
-  SlidersHorizontal, CheckCircle2
+  SlidersHorizontal, CheckCircle2, Eye, EyeOff, Loader2
 } from 'lucide-react';
 import { BIService } from '../services/biApi';
+import { GoalSellerItem } from '../types/goals.types';
 import ModalMetasMarca from './ModalMetasMarca';
 import BulkReplicateModal from './BulkReplicateModal';
 import { formatBRL } from '../utils/format';
@@ -35,6 +36,8 @@ export default function GerenciadorMetas() {
   const [entityType, setEntityType] = useState<EntityTab>('vendedor');
   const [metric, setMetric] = useState<'faturamento' | 'pedidos' | 'ticket'>('faturamento');
   const [searchTerm, setSearchTerm] = useState('');
+  const [showInactiveSellers, setShowInactiveSellers] = useState(false);
+  const [togglingSellerId, setTogglingSellerId] = useState<number | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   // Modais
@@ -54,10 +57,22 @@ export default function GerenciadorMetas() {
     queryFn: BIService.getLojasList,
   });
 
-  const { data: sellers = [] } = useQuery<any[]>({
-    queryKey: ['goalsSellers'],
-    queryFn: BIService.getSellersList,
+  const { data: allSellers = [] } = useQuery<GoalSellerItem[]>({
+    queryKey: ['goalsSellers', 'all'],
+    queryFn: () => BIService.getSellersList({ include_inactive: true }),
   });
+
+  const activeSellers = useMemo(
+    () => allSellers.filter((s) => s.ativo_efetivo !== false),
+    [allSellers]
+  );
+
+  const inactiveSellersCount = allSellers.length - activeSellers.length;
+
+  const visibleSellers = useMemo(
+    () => (showInactiveSellers ? allSellers : activeSellers),
+    [showInactiveSellers, allSellers, activeSellers]
+  );
 
   const { data: brandsList = [] } = useQuery<any[]>({
     queryKey: ['goalsBrands', month, year],
@@ -110,7 +125,7 @@ export default function GerenciadorMetas() {
     const list = entityType === 'loja'
       ? lojasList
       : entityType === 'vendedor'
-        ? sellers
+        ? allSellers
         : brandsList;
 
     list.forEach((item) => {
@@ -121,16 +136,40 @@ export default function GerenciadorMetas() {
     });
 
     setLocalValues(map);
-  }, [currentGoalsData, entityType, lojasList, sellers, brandsList]);
+  }, [currentGoalsData, entityType, lojasList, allSellers, brandsList]);
 
   const invalidateAllGoalsCaches = () => {
     queryClient.invalidateQueries({ queryKey: ['goalsList'] });
-    queryClient.invalidateQueries({ queryKey: ['bi', 'goals'] });
+    queryClient.invalidateQueries({ queryKey: ['goalsSellers'] });
+    queryClient.invalidateQueries({ queryKey: ['bi'] });
     queryClient.invalidateQueries({ queryKey: ['goals-summary'] });
     queryClient.invalidateQueries({ queryKey: ['seller-goals-details'] });
     queryClient.invalidateQueries({ queryKey: ['/bi/goals/summary'] });
     queryClient.invalidateQueries({ queryKey: ['/estatisticas/overview'] });
+    queryClient.invalidateQueries({ queryKey: ['ranking'] });
+    queryClient.invalidateQueries({ queryKey: ['estatisticas'] });
   };
+
+  const toggleSellerStatusMutation = useMutation({
+    mutationFn: async ({ id, ativo_dashboard }: { id: number; nome: string; ativo_dashboard: boolean }) => {
+      setTogglingSellerId(id);
+      return BIService.toggleSellerStatus(id, ativo_dashboard);
+    },
+    onSuccess: (_data, vars) => {
+      invalidateAllGoalsCaches();
+      showToast(
+        vars.ativo_dashboard
+          ? `Vendedor "${vars.nome}" reativado — voltará a aparecer nas estatísticas e metas.`
+          : `Vendedor "${vars.nome}" desativado — oculto das estatísticas, rankings e metas.`
+      );
+    },
+    onError: (err: any) => {
+      alert(`Erro ao atualizar status do vendedor: ${err.response?.data?.error || err.message}`);
+    },
+    onSettled: () => {
+      setTogglingSellerId(null);
+    },
+  });
 
   // Mutations
   const saveBatchMutation = useMutation({
@@ -214,12 +253,34 @@ export default function GerenciadorMetas() {
 
   const getEntitiesList = () => {
     if (entityType === 'loja') {
-      return lojasList.map((l) => ({ id: Number(l.id_firebird || l.id), nome: l.nome }));
+      return lojasList.map((l) => ({
+        id: Number(l.id_firebird || l.id),
+        nome: l.nome,
+        ativo_efetivo: true,
+        ultima_venda: null as string | null,
+      }));
     }
     if (entityType === 'vendedor') {
-      return sellers.map((s) => ({ id: Number(s.id_firebird || s.id), nome: s.nome }));
+      return visibleSellers.map((s) => ({
+        id: Number(s.id_firebird || s.id),
+        nome: s.nome,
+        ativo_efetivo: s.ativo_efetivo !== false,
+        ultima_venda: s.ultima_venda ?? null,
+      }));
     }
-    return brandsList.map((b) => ({ id: Number(b.id_firebird || b.id), nome: b.nome }));
+    return brandsList.map((b) => ({
+      id: Number(b.id_firebird || b.id),
+      nome: b.nome,
+      ativo_efetivo: true,
+      ultima_venda: null as string | null,
+    }));
+  };
+
+  const formatLastSaleDate = (isoDate?: string | null) => {
+    if (!isoDate) return 'Sem vendas registradas';
+    const d = new Date(isoDate);
+    if (isNaN(d.getTime())) return 'Sem vendas registradas';
+    return `Últ. venda: ${d.toLocaleDateString('pt-BR', { timeZone: 'UTC' })}`;
   };
 
   const handleSaveGrid = () => {
@@ -227,6 +288,7 @@ export default function GerenciadorMetas() {
     const items: { referencia_id: number; valor: number }[] = [];
 
     entities.forEach((ent) => {
+      if (entityType === 'vendedor' && !ent.ativo_efetivo) return;
       const raw = localValues[ent.id];
       if (raw === '' || raw === undefined) return;
       const val = parseFloat(String(raw).replace(',', '.'));
@@ -294,7 +356,12 @@ export default function GerenciadorMetas() {
   };
 
   // Cálculos de resumo em tempo real
-  const entities = useMemo(() => getEntitiesList(), [entityType, lojasList, sellers, brandsList]);
+  const entities = useMemo(() => getEntitiesList(), [entityType, lojasList, visibleSellers, brandsList]);
+
+  const activeSellerIdSet = useMemo(
+    () => new Set(activeSellers.map((s) => Number(s.id_firebird || s.id))),
+    [activeSellers]
+  );
 
   const mergedRows = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -308,6 +375,8 @@ export default function GerenciadorMetas() {
         return {
           id: ent.id,
           nome: ent.nome,
+          ativo_efetivo: ent.ativo_efetivo,
+          ultima_venda: ent.ultima_venda,
           goal_id: existing?.id,
           detalhado: Boolean(existing?.detalhado_por_marca),
           valor: valStr,
@@ -315,7 +384,7 @@ export default function GerenciadorMetas() {
       });
   }, [entities, searchTerm, goalsList, localValues]);
 
-  // Totais consolidados (Loja vs Soma Vendedores)
+  // Totais consolidados (Loja vs Soma Vendedores Ativos)
   const metaLojaTotal = useMemo(() => {
     if (entityType === 'loja') {
       return entities.reduce((acc, ent) => acc + (parseFloat(localValues[ent.id] || '0') || 0), 0);
@@ -325,23 +394,35 @@ export default function GerenciadorMetas() {
 
   const somaVendedoresTotal = useMemo(() => {
     if (entityType === 'vendedor') {
-      return entities.reduce((acc, ent) => acc + (parseFloat(localValues[ent.id] || '0') || 0), 0);
+      return activeSellers.reduce((acc, s) => {
+        const id = Number(s.id_firebird || s.id);
+        return acc + (parseFloat(localValues[id] || '0') || 0);
+      }, 0);
     }
-    return (sellerGoalsData?.metas || []).reduce((acc, m) => acc + (Number(m.valor_meta) || 0), 0);
-  }, [entityType, entities, localValues, sellerGoalsData]);
+    return (sellerGoalsData?.metas || [])
+      .filter((m) => activeSellerIdSet.size === 0 || activeSellerIdSet.has(Number(m.referencia_id)))
+      .reduce((acc, m) => acc + (Number(m.valor_meta) || 0), 0);
+  }, [entityType, activeSellers, activeSellerIdSet, localValues, sellerGoalsData]);
+
+  const progressEntities = useMemo(() => {
+    if (entityType === 'vendedor') {
+      return activeSellers.map((s) => ({ id: Number(s.id_firebird || s.id) }));
+    }
+    return entities;
+  }, [entityType, activeSellers, entities]);
 
   const filledCount = useMemo(
-    () => entities.filter((ent) => (parseFloat(localValues[ent.id] || '0') || 0) > 0).length,
-    [entities, localValues]
+    () => progressEntities.filter((ent) => (parseFloat(localValues[ent.id] || '0') || 0) > 0).length,
+    [progressEntities, localValues]
   );
-  const fillPercentage = entities.length > 0 ? Math.round((filledCount / entities.length) * 100) : 0;
+  const fillPercentage = progressEntities.length > 0 ? Math.round((filledCount / progressEntities.length) * 100) : 0;
 
-  // Ferramentas de preenchimento rápido (para Vendedores)
+  // Ferramentas de preenchimento rápido (somente para Vendedores Ativos)
   const handleDistributeStoreGoal = () => {
-    if (entities.length === 0) return;
+    if (activeSellers.length === 0) return;
     const defaultTotal = metaLojaTotal > 0 ? metaLojaTotal.toFixed(2) : '';
     const totalInput = window.prompt(
-      'Digite o valor total para dividir igualmente entre todos os vendedores:',
+      `Digite o valor total para dividir igualmente entre os ${activeSellers.length} vendedores ativos:`,
       defaultTotal
     );
     if (totalInput === null) return;
@@ -350,18 +431,19 @@ export default function GerenciadorMetas() {
       alert('Digite um valor numérico válido maior que zero.');
       return;
     }
-    const equalShare = (totalVal / entities.length).toFixed(2);
+    const equalShare = (totalVal / activeSellers.length).toFixed(2);
     const next: Record<number, string> = { ...localValues };
-    entities.forEach((ent) => {
-      next[ent.id] = equalShare;
+    activeSellers.forEach((s) => {
+      const id = Number(s.id_firebird || s.id);
+      next[id] = equalShare;
     });
     setLocalValues(next);
-    showToast(`Dividido em ${entities.length} parcelas de ${formatBRL(parseFloat(equalShare))}. Clique em "Salvar Metas" para confirmar.`);
+    showToast(`Dividido entre ${activeSellers.length} vendedores ativos em parcelas de ${formatBRL(parseFloat(equalShare))}. Clique em "Salvar Metas" para confirmar.`);
   };
 
   const handleApplyFixedValue = () => {
-    if (entities.length === 0) return;
-    const valueInput = window.prompt('Digite o valor fixo para aplicar a todos os vendedores:');
+    if (activeSellers.length === 0) return;
+    const valueInput = window.prompt(`Digite o valor fixo para aplicar aos ${activeSellers.length} vendedores ativos:`);
     if (valueInput === null) return;
     const fixedVal = parseFloat(valueInput.replace(',', '.'));
     if (isNaN(fixedVal) || fixedVal < 0) {
@@ -369,11 +451,12 @@ export default function GerenciadorMetas() {
       return;
     }
     const next: Record<number, string> = { ...localValues };
-    entities.forEach((ent) => {
-      next[ent.id] = fixedVal.toString();
+    activeSellers.forEach((s) => {
+      const id = Number(s.id_firebird || s.id);
+      next[id] = fixedVal.toString();
     });
     setLocalValues(next);
-    showToast(`Valor aplicado a todos os vendedores. Clique em "Salvar Metas" para confirmar.`);
+    showToast(`Valor aplicado aos ${activeSellers.length} vendedores ativos. Clique em "Salvar Metas" para confirmar.`);
   };
 
   const formatMetricValue = (v: number) =>
@@ -523,10 +606,10 @@ export default function GerenciadorMetas() {
           <div className="flex justify-between items-start gap-2">
             <div>
               <span className="text-[11px] uppercase font-bold tracking-wider text-text-secondary block mb-1">
-                Status ({entityType === 'loja' ? 'Lojas' : entityType === 'vendedor' ? 'Vendedores' : 'Marcas'})
+                Status ({entityType === 'loja' ? 'Lojas' : entityType === 'vendedor' ? 'Vendedores Ativos' : 'Marcas'})
               </span>
               <span className="text-2xl font-black text-text-primary block">
-                {filledCount} de {entities.length}{' '}
+                {filledCount} de {progressEntities.length}{' '}
                 <span className="text-xs text-text-secondary font-semibold">com meta</span>
               </span>
             </div>
@@ -665,6 +748,23 @@ export default function GerenciadorMetas() {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                onClick={() => setShowInactiveSellers((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                  showInactiveSellers
+                    ? 'bg-amber-500/15 border-amber-500/35 text-amber-700 dark:text-amber-300'
+                    : 'bg-bg-secondary hover:bg-bg-secondary/80 border-border text-text-secondary hover:text-text-primary'
+                }`}
+                title="Alternar exibição de vendedores desativados/ocultos para poder reativá-los"
+              >
+                {showInactiveSellers ? <Eye size={13} /> : <EyeOff size={13} />}
+                <span>
+                  {showInactiveSellers
+                    ? `Ocultar Inativos (${inactiveSellersCount})`
+                    : `Mostrar Inativos (${inactiveSellersCount})`}
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={handleDistributeStoreGoal}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-bg-secondary hover:bg-bg-secondary/80 border border-border text-text-primary transition-colors cursor-pointer"
               >
@@ -692,17 +792,20 @@ export default function GerenciadorMetas() {
                 <th className="p-4 pl-6">
                   {entityType === 'loja' ? 'Loja / Filial' : entityType === 'vendedor' ? 'Vendedor' : 'Marca'}
                 </th>
-                <th className="p-4 text-right w-[260px]">
+                {entityType === 'vendedor' && (
+                  <th className="p-4 text-center w-[170px]">Nas Estatísticas</th>
+                )}
+                <th className="p-4 text-right w-[240px]">
                   Meta Mensal ({metric === 'pedidos' ? 'Qtd' : 'R$'})
                 </th>
-                <th className="p-4 text-center w-[140px]">Status</th>
-                <th className="p-4 text-right pr-6 w-[200px]">Ações</th>
+                <th className="p-4 text-center w-[130px]">Status</th>
+                <th className="p-4 text-right pr-6 w-[180px]">Ações</th>
               </tr>
             </thead>
             <tbody>
               {isLoading ? (
                 <tr>
-                  <td colSpan={4} className="p-12 text-center text-text-secondary">
+                  <td colSpan={entityType === 'vendedor' ? 5 : 4} className="p-12 text-center text-text-secondary">
                     <div className="flex flex-col items-center gap-2 justify-center">
                       <div className="animate-spin rounded-full h-6 w-6 border-2 border-emerald-500 border-t-transparent" />
                       <span>Carregando metas...</span>
@@ -711,32 +814,95 @@ export default function GerenciadorMetas() {
                 </tr>
               ) : mergedRows.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="p-12 text-center text-text-secondary text-sm">
+                  <td colSpan={entityType === 'vendedor' ? 5 : 4} className="p-12 text-center text-text-secondary text-sm">
                     {searchTerm
                       ? 'Nenhum resultado encontrado para a pesquisa.'
-                      : 'Nenhum registro disponível para este módulo.'}
+                      : 'Nenhum registro ativo disponível para este módulo.'}
                   </td>
                 </tr>
               ) : (
                 mergedRows.map((item) => {
                   const numVal = parseFloat(item.valor || '0') || 0;
                   const isDefined = Boolean(item.goal_id && numVal > 0);
+                  const isActiveSeller = item.ativo_efetivo !== false;
+                  const isToggling = togglingSellerId === item.id;
 
                   return (
                     <tr
                       key={item.id}
-                      className={`border-b border-border/40 hover:bg-bg-secondary/20 transition-colors ${isDefined ? 'row-defined' : ''}`}
+                      className={`border-b border-border/40 hover:bg-bg-secondary/20 transition-colors ${
+                        isDefined ? 'row-defined' : ''
+                      } ${!isActiveSeller ? 'opacity-65 bg-slate-50/70 dark:bg-slate-900/40' : ''}`}
                     >
                       <td className="p-4 pl-6 font-semibold text-text-primary">
-                        <div className="flex items-center gap-2">
-                          <span>{item.nome}</span>
-                          {item.detalhado && (
-                            <span className="text-[10px] bg-blue-500/10 text-blue-600 dark:text-blue-400 font-bold px-1.5 py-0.5 rounded border border-blue-500/20">
-                              Por Marca
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className={!isActiveSeller ? 'line-through text-text-secondary' : ''}>
+                              {item.nome}
+                            </span>
+                            {item.detalhado && (
+                              <span className="text-[10px] bg-blue-500/10 text-blue-600 dark:text-blue-400 font-bold px-1.5 py-0.5 rounded border border-blue-500/20">
+                                Por Marca
+                              </span>
+                            )}
+                            {entityType === 'vendedor' && !isActiveSeller && (
+                              <span className="text-[10px] bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 font-bold px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700">
+                                Oculto das estatísticas
+                              </span>
+                            )}
+                          </div>
+                          {entityType === 'vendedor' && (
+                            <span className="text-[11px] font-normal text-text-secondary">
+                              {formatLastSaleDate(item.ultima_venda)}
                             </span>
                           )}
                         </div>
                       </td>
+
+                      {entityType === 'vendedor' && (
+                        <td className="p-4 text-center">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={isActiveSeller}
+                            disabled={isToggling}
+                            onClick={() =>
+                              toggleSellerStatusMutation.mutate({
+                                id: item.id,
+                                nome: item.nome,
+                                ativo_dashboard: !isActiveSeller,
+                              })
+                            }
+                            title={
+                              isActiveSeller
+                                ? 'Clique para desativar e ocultar este vendedor das estatísticas, rankings e metas'
+                                : 'Clique para reativar este vendedor nas estatísticas e metas'
+                            }
+                            className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full border text-[11px] font-bold transition-all cursor-pointer disabled:opacity-60 ${
+                              isActiveSeller
+                                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                                : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+                            }`}
+                          >
+                            {isToggling ? (
+                              <Loader2 size={13} className="animate-spin" />
+                            ) : (
+                              <span
+                                className={`w-7 h-4 rounded-full relative inline-flex items-center transition-colors ${
+                                  isActiveSeller ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
+                                }`}
+                              >
+                                <span
+                                  className={`w-3 h-3 rounded-full bg-white shadow-xs transition-transform ${
+                                    isActiveSeller ? 'translate-x-3.5' : 'translate-x-0.5'
+                                  }`}
+                                />
+                              </span>
+                            )}
+                            <span>{isActiveSeller ? 'Ativo' : 'Oculto'}</span>
+                          </button>
+                        </td>
+                      )}
 
                       <td className="p-4 text-right font-semibold">
                         <div className="relative inline-flex items-center justify-end">
@@ -749,8 +915,11 @@ export default function GerenciadorMetas() {
                             type="number"
                             placeholder="0,00"
                             value={item.valor}
+                            disabled={entityType === 'vendedor' && !isActiveSeller}
                             onChange={(e) => handleValueChange(item.id, e.target.value)}
-                            className={`metas-input-goal ${metric !== 'pedidos' ? '!pl-8' : ''} ${numVal > 0 ? 'filled' : ''}`}
+                            className={`metas-input-goal ${metric !== 'pedidos' ? '!pl-8' : ''} ${numVal > 0 ? 'filled' : ''} ${
+                              entityType === 'vendedor' && !isActiveSeller ? 'opacity-50 cursor-not-allowed' : ''
+                            }`}
                             step={metric === 'pedidos' ? '1' : '0.01'}
                             min="0"
                           />
@@ -827,7 +996,8 @@ export default function GerenciadorMetas() {
           <p className="font-semibold text-text-primary">Como funcionam as metas:</p>
           <ul className="list-disc list-inside space-y-0.5">
             <li><strong>Meta Geral / Loja:</strong> define a meta oficial da empresa (ou de cada filial) exibida no velocímetro da Visão Estratégica e do Monitor de Vendas.</li>
-            <li><strong>Metas por Vendedor:</strong> digite o valor individual de cada vendedor direto na tabela e clique em <strong>Salvar Metas</strong>. Se nenhuma Meta Geral da Loja for informada, o sistema soma automaticamente as metas dos vendedores.</li>
+            <li><strong>Metas por Vendedor:</strong> exibe apenas vendedores ativos por padrão. Digite o valor individual e clique em <strong>Salvar Metas</strong>. Se nenhuma Meta Geral da Loja for informada, o sistema soma automaticamente as metas dos vendedores ativos.</li>
+            <li><strong>Chave "Nas Estatísticas" (Ativo/Oculto):</strong> desative vendedores antigos ou inativos para que eles deixem de aparecer nas estatísticas, rankings, filtros e metas (sem perder o faturamento histórico total da loja). Use <strong>Mostrar Inativos</strong> se precisar reativá-los depois.</li>
             <li><strong>Botão Marcas (opcional):</strong> só use se desejar quebrar a meta de um vendedor específico por marca.</li>
           </ul>
         </div>

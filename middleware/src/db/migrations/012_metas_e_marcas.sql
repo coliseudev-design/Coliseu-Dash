@@ -94,3 +94,8 @@ CREATE TABLE IF NOT EXISTS dash_usuario_marcas (
 );
 CREATE INDEX IF NOT EXISTS idx_usuario_marcas_tenant_user
     ON dash_usuario_marcas (tenant_id, usuario_id);
+
+-- 7. Controle independente de visibilidade de vendedores nas estatísticas/metas (preservado entre syncs Firebird)
+ALTER TABLE dash_vendedores ADD COLUMN IF NOT EXISTS ativo_dashboard BOOLEAN NOT NULL DEFAULT TRUE;
+CREATE INDEX IF NOT EXISTS idx_dash_vendedores_ativo_dash
+    ON dash_vendedores (tenant_id, ativo, ativo_dashboard);

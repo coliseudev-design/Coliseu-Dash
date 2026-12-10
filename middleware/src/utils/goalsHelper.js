@@ -451,16 +451,23 @@ async function resolvePeriodMetaTotal(tenantId, options = {}) {
             sellerJoinClause = ` AND m.referencia_id = ANY($${params.length}::int[])`;
         }
 
+        const activeSellerClause = !hasVendedorFilter
+            ? ' AND COALESCE(vd.ativo, true) = true AND COALESCE(vd.ativo_dashboard, true) = true'
+            : '';
+
         const vmRes = await db.query(
             `SELECT COALESCE(SUM(mvm.valor_meta), 0)::numeric(15,2) AS total
              FROM dash_metas_vendedor_marca mvm
              JOIN dash_metas_dashboard m
                ON m.tenant_id = mvm.tenant_id AND m.id = mvm.meta_vendedor_id
+             LEFT JOIN dash_vendedores vd
+               ON vd.tenant_id = m.tenant_id AND vd.id_firebird = m.referencia_id
              WHERE mvm.tenant_id = $1
                AND (LPAD(mvm.ano::text, 4, '0') || '-' || LPAD(mvm.mes::text, 2, '0')) = ANY($2::text[])
                AND mvm.marca_id = ANY($3::int[])
                AND m.tipo = ANY($${params.length + 1}::text[])
-               ${sellerJoinClause}`,
+               ${sellerJoinClause}
+               ${activeSellerClause}`,
             [...params, sellerGoalTypes]
         );
         const vmTotal = parseFloat(vmRes.rows[0]?.total || 0);
@@ -488,6 +495,10 @@ async function resolvePeriodMetaTotal(tenantId, options = {}) {
         sellerClause = ` AND m.referencia_id = ANY($${params.length}::int[])`;
     }
 
+    const activeSellerClause = !hasVendedorFilter
+        ? ' AND COALESCE(vd.ativo, true) = true AND COALESCE(vd.ativo_dashboard, true) = true'
+        : '';
+
     const sellerMetaRes = await db.query(
         `SELECT COALESCE(SUM(meta_efetiva), 0)::numeric(15,2) AS total
          FROM (
@@ -499,6 +510,8 @@ async function resolvePeriodMetaTotal(tenantId, options = {}) {
                      ELSE COALESCE(SUM(mvm.valor_meta), 0)
                  END AS meta_efetiva
              FROM dash_metas_dashboard m
+             LEFT JOIN dash_vendedores vd
+               ON vd.tenant_id = m.tenant_id AND vd.id_firebird = m.referencia_id
              LEFT JOIN dash_metas_vendedor_marca mvm
                ON mvm.tenant_id = m.tenant_id
               AND mvm.meta_vendedor_id = m.id
@@ -508,6 +521,7 @@ async function resolvePeriodMetaTotal(tenantId, options = {}) {
                AND m.tipo = ANY($2::text[])
                AND TO_CHAR(m.data_referencia AT TIME ZONE 'UTC', 'YYYY-MM') = ANY($3::text[])
                ${sellerClause}
+               ${activeSellerClause}
              GROUP BY m.referencia_id, ym
          ) sub`,
         params

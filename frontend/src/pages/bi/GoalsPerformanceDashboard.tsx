@@ -71,7 +71,9 @@ export default function GoalsPerformanceDashboard() {
   const [periodWindow, setPeriodWindow] = useState<PeriodWindow>('last3');
   const [oldestFirst, setOldestFirst] = useState<boolean>(false);
   const [sellerSearch, setSellerSearch] = useState<string>('');
-  const [selectedSellerId, setSelectedSellerId] = useState<number | null>(null);
+  const [selectedSellerId, setSelectedSellerId] = useState<number | 'todos' | null>(
+    hasSellerRls ? null : 'todos'
+  );
 
   // UI states
   const [expandedMonths, setExpandedMonths] = useState<Record<string, boolean>>({});
@@ -103,10 +105,10 @@ export default function GoalsPerformanceDashboard() {
     staleTime: 60_000,
   });
 
-  // Lista de vendedores
+  // Lista de vendedores ativos
   const { data: sellersList = [], isLoading: loadingSellers } = useQuery<any[]>({
     queryKey: ['goalsSellers'],
-    queryFn: BIService.getSellersList,
+    queryFn: () => BIService.getSellersList(),
     staleTime: 5 * 60_000,
   });
 
@@ -117,16 +119,24 @@ export default function GoalsPerformanceDashboard() {
   }, [sellersList, sellerSearch]);
 
   useEffect(() => {
-    if (sellersList.length === 0) return;
     if (hasSellerRls && user?.allowedSellers?.length) {
+      if (sellersList.length === 0) return;
       const allowedFirst = sellersList.find((s) => user.allowedSellers!.map(Number).includes(Number(s.id)));
       if (allowedFirst && selectedSellerId !== Number(allowedFirst.id)) {
         setSelectedSellerId(Number(allowedFirst.id));
-        return;
       }
+      return;
     }
-    if (selectedSellerId === null || !sellersList.some((s) => Number(s.id) === selectedSellerId)) {
-      setSelectedSellerId(Number(sellersList[0].id));
+    if (selectedSellerId === null) {
+      setSelectedSellerId('todos');
+      return;
+    }
+    if (
+      selectedSellerId !== 'todos' &&
+      sellersList.length > 0 &&
+      !sellersList.some((s) => Number(s.id) === selectedSellerId)
+    ) {
+      setSelectedSellerId('todos');
     }
   }, [sellersList, hasSellerRls, user?.allowedSellers, selectedSellerId]);
 
@@ -191,10 +201,15 @@ export default function GoalsPerformanceDashboard() {
     return { meta, realizado, pct, diferenca };
   }, [visibleMonths]);
 
+  const isAllSellers = selectedSellerId === 'todos';
+
   const activeSellerName = useMemo(() => {
+    if (isAllSellers) {
+      return `Todos os Vendedores (${sellersList.length} ${sellersList.length === 1 ? 'ativo' : 'ativos'})`;
+    }
     const found = sellersList.find((s) => Number(s.id) === selectedSellerId);
     return found?.nome || 'Selecione um vendedor';
-  }, [sellersList, selectedSellerId]);
+  }, [sellersList, selectedSellerId, isAllSellers]);
 
   const toggleExpandMonth = (mes: number) => {
     const key = `${selectedYear}-${mes}`;
@@ -204,7 +219,7 @@ export default function GoalsPerformanceDashboard() {
   const openProductsModal = (mes: number, item: MonthlyGoalBrandItem) => {
     setProductModal({
       open: true,
-      vendedorId: selectedSellerId,
+      vendedorId: typeof selectedSellerId === 'number' ? selectedSellerId : null,
       vendedorNome: activeSellerName,
       brandName: item.marca,
       mes,
@@ -249,13 +264,19 @@ export default function GoalsPerformanceDashboard() {
         <select
           value={selectedSellerId ?? ''}
           disabled={hasSellerRls}
-          onChange={(e) => setSelectedSellerId(e.target.value ? Number(e.target.value) : null)}
+          onChange={(e) => {
+            const val = e.target.value;
+            setSelectedSellerId(val === 'todos' ? 'todos' : val ? Number(val) : 'todos');
+          }}
           className={clsx(
             'h-9 px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-white focus:outline-none focus:border-emerald-500',
             hasSellerRls && 'opacity-80 cursor-not-allowed'
           )}
         >
-          {filteredSellers.length === 0 ? (
+          {!hasSellerRls && (
+            <option value="todos">Todos os Vendedores (Consolidado)</option>
+          )}
+          {filteredSellers.length === 0 && hasSellerRls ? (
             <option value="">Nenhum vendedor encontrado</option>
           ) : (
             filteredSellers.map((s) => (
@@ -379,9 +400,15 @@ export default function GoalsPerformanceDashboard() {
                   <span className="text-xs text-slate-500 dark:text-slate-400">
                     de <strong className="text-blue-600 dark:text-blue-400 font-mono">{formatBRL(metaGeralLoja.meta_total)}</strong>
                   </span>
-                  <span className={clsx('px-2 py-0.5 rounded-full text-[11px] font-black border', lojaColors.badge)}>
-                    {lojaPct.toFixed(1)}%
-                  </span>
+                  {metaGeralLoja.meta_total > 0 ? (
+                    <span className={clsx('px-2 py-0.5 rounded-full text-[11px] font-black border', lojaColors.badge)}>
+                      {lojaPct.toFixed(1)}%
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-bold border bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700">
+                      Sem meta
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -394,12 +421,25 @@ export default function GoalsPerformanceDashboard() {
                 </span>
               </div>
               <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/60">
-                <span className="text-[10px] font-bold uppercase text-slate-400 block">
-                  {metaGeralLoja.diferenca >= 0 ? 'Superado' : 'Faltante'}
-                </span>
-                <span className={clsx('font-mono font-extrabold', metaGeralLoja.diferenca >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400')}>
-                  {formatBRL(Math.abs(metaGeralLoja.diferenca))}
-                </span>
+                {metaGeralLoja.meta_total > 0 ? (
+                  <>
+                    <span className="text-[10px] font-bold uppercase text-slate-400 block">
+                      {metaGeralLoja.diferenca >= 0 ? 'Superado' : 'Faltante'}
+                    </span>
+                    <span className={clsx('font-mono font-extrabold', metaGeralLoja.diferenca >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400')}>
+                      {formatBRL(Math.abs(metaGeralLoja.diferenca))}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-[10px] font-bold uppercase text-slate-400 block">
+                      Status da Meta
+                    </span>
+                    <span className="font-bold text-slate-500 dark:text-slate-400">
+                      Não definida
+                    </span>
+                  </>
+                )}
               </div>
               <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/60 col-span-2 sm:col-span-1">
                 <span className="text-[10px] font-bold uppercase text-slate-400 block">Dias Úteis</span>
@@ -462,7 +502,7 @@ export default function GoalsPerformanceDashboard() {
             </div>
             <div>
               <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Desempenho Individual do Vendedor
+                {isAllSellers ? 'Visão Consolidada da Equipe' : 'Desempenho Individual do Vendedor'}
               </p>
               <h2 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
                 {activeSellerName}
@@ -481,7 +521,11 @@ export default function GoalsPerformanceDashboard() {
           {loadingSellers || loadingDetails ? (
             <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-500">
               <Loader2 size={28} className="animate-spin text-emerald-500" />
-              <p className="text-xs font-semibold">Carregando realizado líquido e metas do vendedor...</p>
+              <p className="text-xs font-semibold">
+                {isAllSellers
+                  ? 'Carregando realizado líquido e metas consolidadas...'
+                  : 'Carregando realizado líquido e metas do vendedor...'}
+              </p>
             </div>
           ) : isErrorDetails ? (
             <div className="py-14 flex flex-col items-center justify-center gap-2 text-red-500 text-center">
@@ -489,18 +533,19 @@ export default function GoalsPerformanceDashboard() {
               <p className="text-sm font-bold">Não foi possível carregar as metas deste vendedor.</p>
               <p className="text-xs text-slate-500">Verifique se você possui permissão de visualização.</p>
             </div>
-          ) : sellersList.length === 0 ? (
+          ) : !isAllSellers && sellersList.length === 0 ? (
             <div className="py-14 flex flex-col items-center justify-center gap-2 text-slate-500 text-center text-sm">
               <Target size={28} className="text-slate-400" />
-              <p className="font-semibold">Nenhum vendedor disponível para exibição.</p>
+              <p className="font-semibold">Nenhum vendedor ativo disponível para exibição.</p>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
               {visibleMonths.map((m) => {
                 const colors = getAttainmentClasses(m.atingimento_pct);
                 const isExpanded = Boolean(expandedMonths[`${selectedYear}-${m.mes}`]);
-                const hasBrands = Array.isArray(m.marcas) && m.marcas.length > 0;
-                const progressWidth = Math.min(100, Math.max(0, m.atingimento_pct));
+                const hasBrands = !isAllSellers && Array.isArray(m.marcas) && m.marcas.length > 0;
+                const hasSellersBreakdown = isAllSellers && Array.isArray(m.vendedores) && m.vendedores.length > 0;
+                const progressWidth = m.meta > 0 ? Math.min(100, Math.max(0, m.atingimento_pct)) : 0;
 
                 return (
                   <div
@@ -518,9 +563,15 @@ export default function GoalsPerformanceDashboard() {
                           </span>
                         )}
                       </div>
-                      <span className={clsx('px-2.5 py-0.5 rounded-full text-[11px] font-black border', colors.badge)}>
-                        {m.atingimento_pct.toFixed(1)}%
-                      </span>
+                      {m.meta > 0 ? (
+                        <span className={clsx('px-2.5 py-0.5 rounded-full text-[11px] font-black border', colors.badge)}>
+                          {m.atingimento_pct.toFixed(1)}%
+                        </span>
+                      ) : (
+                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold border bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700">
+                          Sem meta
+                        </span>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-2 gap-2.5">
@@ -566,6 +617,65 @@ export default function GoalsPerformanceDashboard() {
                         )}
                       </div>
                     </div>
+
+                    {/* Detalhamento por vendedor ativo quando na visão Todos */}
+                    {hasSellersBreakdown && (
+                      <div className="pt-1 border-t border-slate-200/70 dark:border-slate-700/70">
+                        <button
+                          type="button"
+                          onClick={() => toggleExpandMonth(m.mes)}
+                          className="w-full flex items-center justify-between text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-emerald-600 dark:hover:text-emerald-400 py-1 cursor-pointer"
+                        >
+                          <span>
+                            {isExpanded ? 'Ocultar Vendedores' : 'Ver Vendedores'} ({m.vendedores!.length})
+                          </span>
+                          {isExpanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                        </button>
+
+                        {isExpanded && (
+                          <div className="mt-2 space-y-2 max-h-64 overflow-y-auto pr-1">
+                            {m.vendedores!.map((sv) => {
+                              const sc = getAttainmentClasses(sv.atingimento_pct);
+                              return (
+                                <button
+                                  type="button"
+                                  key={sv.vendedor_id}
+                                  onClick={() => setSelectedSellerId(sv.vendedor_id)}
+                                  className="w-full text-left rounded-xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700/70 hover:border-emerald-500/40 p-2.5 flex flex-col gap-1.5 transition-colors cursor-pointer"
+                                  title={`Abrir histórico completo de ${sv.nome}`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
+                                      {sv.nome}
+                                    </span>
+                                    <span className={clsx('text-[10px] font-black shrink-0', sv.meta > 0 ? sc.text : 'text-slate-400')}>
+                                      {sv.meta > 0 ? `${sv.atingimento_pct.toFixed(1)}%` : 'Sem meta'}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center justify-between text-[11px] font-mono">
+                                    <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+                                      {formatBRL(sv.realizado)}
+                                    </span>
+                                    <span className="text-slate-400">/</span>
+                                    <span className="text-blue-600 dark:text-blue-400 font-semibold">
+                                      {formatBRL(sv.meta)}
+                                    </span>
+                                  </div>
+                                  {sv.meta > 0 && (
+                                    <div className="w-full h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                                      <div
+                                        className={clsx('h-full rounded-full', sc.bar)}
+                                        style={{ width: `${Math.min(100, Math.max(0, sv.atingimento_pct))}%` }}
+                                      />
+                                    </div>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {/* Detalhamento opcional por marca (somente quando existir) */}
                     {hasBrands && (
@@ -642,11 +752,17 @@ export default function GoalsPerformanceDashboard() {
           <div className="px-5 py-4 border-t border-slate-200/80 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <span className="text-xs font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                Consolidado do Vendedor ({visibleMonths.length} {visibleMonths.length === 1 ? 'mês' : 'meses'})
+                {isAllSellers ? 'Consolidado Geral' : 'Consolidado do Vendedor'} ({visibleMonths.length} {visibleMonths.length === 1 ? 'mês' : 'meses'})
               </span>
-              <span className={clsx('px-2.5 py-0.5 rounded-full text-xs font-black border', consolidatedColors.badge)}>
-                {consolidated.pct.toFixed(1)}%
-              </span>
+              {consolidated.meta > 0 ? (
+                <span className={clsx('px-2.5 py-0.5 rounded-full text-xs font-black border', consolidatedColors.badge)}>
+                  {consolidated.pct.toFixed(1)}%
+                </span>
+              ) : (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold border bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700">
+                  Sem meta
+                </span>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-4 text-xs">
               <div>
@@ -661,20 +777,22 @@ export default function GoalsPerformanceDashboard() {
                   {formatBRL(consolidated.meta)}
                 </span>
               </div>
-              <div>
-                <span className="text-slate-400 font-bold uppercase mr-1.5">Diferença:</span>
-                <span
-                  className={clsx(
-                    'font-mono font-black',
-                    consolidated.diferenca >= 0
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-red-600 dark:text-red-400'
-                  )}
-                >
-                  {consolidated.diferenca >= 0 ? '+' : ''}
-                  {formatBRL(consolidated.diferenca)}
-                </span>
-              </div>
+              {consolidated.meta > 0 && (
+                <div>
+                  <span className="text-slate-400 font-bold uppercase mr-1.5">Diferença:</span>
+                  <span
+                    className={clsx(
+                      'font-mono font-black',
+                      consolidated.diferenca >= 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-red-600 dark:text-red-400'
+                    )}
+                  >
+                    {consolidated.diferenca >= 0 ? '+' : ''}
+                    {formatBRL(consolidated.diferenca)}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         )}

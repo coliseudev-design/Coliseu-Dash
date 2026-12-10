@@ -232,6 +232,10 @@ router.get('/check/:deptoId', async (req, res, next) => {
     }
 });
 
+function getActiveSellerClause(alias = 'vd') {
+    return ` AND COALESCE(${alias}.ativo, true) = true AND COALESCE(${alias}.ativo_dashboard, true) = true`;
+}
+
 module.exports = { 
     router, 
     buildDeptoFilter, 
@@ -239,5 +243,6 @@ module.exports = {
     buildVendedorFilter, 
     buildCidadeFilter, 
     buildGrupoFilter, 
-    buildMarcaFilter 
+    buildMarcaFilter,
+    getActiveSellerClause
 };

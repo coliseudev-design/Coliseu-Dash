@@ -10,7 +10,8 @@ const {
     buildVendedorFilter,
     buildCidadeFilter,
     buildGrupoFilter,
-    buildMarcaFilter
+    buildMarcaFilter,
+    getActiveSellerClause
 } = require('./filiais');
 const cfopUtil = require('../utils/cfop');
 
@@ -229,6 +230,7 @@ router.get('/vendedores', async (req, res, next) => {
             FROM ip
             LEFT JOIN dash_vendedores vd ON vd.id_firebird = ip.vendedor_id_firebird AND vd.tenant_id = $1
             WHERE 1=1
+              ${getActiveSellerClause('vd')}
               ${gf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.categoria\b/g, 'ip.p_categoria')}
               ${mf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.marca\b/g, 'ip.p_marca')}
             GROUP BY ip.vendedor_id_firebird, vd.nome
@@ -244,7 +246,7 @@ router.get('/vendedores', async (req, res, next) => {
             WHERE v.tenant_id = $1 
               AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
               AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-              ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
+              ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause} ${getActiveSellerClause('vd')}
             GROUP BY v.vendedor_id_firebird, vd.nome
         `;
 
@@ -696,7 +698,7 @@ router.get('/ranking', async (req, res, next) => {
                 WHERE v.tenant_id = $1 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
-                  ${salesFilter} ${df.clause} ${vf.clause}
+                  ${salesFilter} ${df.clause} ${vf.clause} ${getActiveSellerClause('vd')}
                 GROUP BY v.vendedor_id_firebird, vd.nome
             `, [tenantId, start, end, ...df.params, ...vf.params]),
             db.query(`

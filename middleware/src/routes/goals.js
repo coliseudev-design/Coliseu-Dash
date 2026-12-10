@@ -134,24 +134,73 @@ router.get('/sellers', async (req, res, next) => {
     try {
         const tenantId = req.tenant.id;
         const allowed = req.user?.allowedSellers;
+        const includeInactive = req.query.include_inactive === 'true' || req.query.include_inactive === '1';
+
         let sql = `
-            SELECT id_firebird AS id, id_firebird, TRIM(nome) AS nome
-            FROM dash_vendedores
-            WHERE tenant_id = $1
-              AND COALESCE(ativo, true) = true
-              AND nome IS NOT NULL AND TRIM(nome) <> ''
+            SELECT
+                vd.id_firebird AS id,
+                vd.id_firebird,
+                TRIM(vd.nome) AS nome,
+                COALESCE(vd.ativo, true) AS ativo,
+                COALESCE(vd.ativo_dashboard, true) AS ativo_dashboard,
+                (COALESCE(vd.ativo, true) AND COALESCE(vd.ativo_dashboard, true)) AS ativo_efetivo,
+                (
+                    SELECT MAX(COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda))
+                    FROM dash_vendas v
+                    WHERE v.tenant_id = vd.tenant_id
+                      AND v.vendedor_id_firebird = vd.id_firebird
+                ) AS ultima_venda
+            FROM dash_vendedores vd
+            WHERE vd.tenant_id = $1
+              AND vd.nome IS NOT NULL AND TRIM(vd.nome) <> ''
         `;
         const params = [tenantId];
 
-        if (Array.isArray(allowed)) {
-            if (allowed.length === 0) return res.json([]);
-            sql += ` AND id_firebird = ANY($2)`;
-            params.push(allowed.map(Number).filter(Number.isFinite));
+        if (!includeInactive) {
+            sql += ` AND COALESCE(vd.ativo, true) = true AND COALESCE(vd.ativo_dashboard, true) = true`;
         }
 
-        sql += ` ORDER BY nome ASC`;
+        if (Array.isArray(allowed)) {
+            if (allowed.length === 0) return res.json([]);
+            params.push(allowed.map(Number).filter(Number.isFinite));
+            sql += ` AND vd.id_firebird = ANY($${params.length})`;
+        }
+
+        sql += ` ORDER BY ativo_efetivo DESC, nome ASC`;
         const { rows } = await db.query(sql, params);
         res.json(rows);
+    } catch (err) {
+        next(err);
+    }
+});
+
+// PUT /api/goals/sellers/:id/status -> Ativa ou desativa um vendedor nas estatísticas/metas (preservado entre syncs)
+router.put('/sellers/:id/status', async (req, res, next) => {
+    if (!(await requireGoalManageAccess(req, res, 'seller'))) return;
+    try {
+        const tenantId = req.tenant.id;
+        const sellerId = parseInt(req.params.id, 10);
+        if (!Number.isFinite(sellerId)) {
+            return res.status(400).json({ error: 'ID do vendedor inválido.' });
+        }
+
+        const ativoDashboard = Boolean(req.body?.ativo_dashboard);
+
+        const { rows } = await db.query(
+            `UPDATE dash_vendedores
+             SET ativo_dashboard = $1,
+                 ativo = CASE WHEN $1 = true THEN true ELSE ativo END
+             WHERE tenant_id = $2 AND id_firebird = $3
+             RETURNING id_firebird AS id, TRIM(nome) AS nome, COALESCE(ativo, true) AS ativo, ativo_dashboard`,
+            [ativoDashboard, tenantId, sellerId]
+        );
+
+        if (rows.length === 0) {
+            return res.status(404).json({ error: 'Vendedor não encontrado.' });
+        }
+
+        invalidateTenant(tenantId);
+        res.json({ ok: true, seller: rows[0] });
     } catch (err) {
         next(err);
     }

@@ -11,7 +11,8 @@ const {
     buildVendedorFilter, 
     buildCidadeFilter, 
     buildGrupoFilter, 
-    buildMarcaFilter 
+    buildMarcaFilter,
+    getActiveSellerClause
 } = require('./filiais');
 const cfopUtil = require('../utils/cfop');
 const { getFiscalStockMap } = require('../utils/fiscalStock');
@@ -214,6 +215,7 @@ router.get('/sales/executive-summary', async (req, res, next) => {
             FROM fat_v f
             FULL OUTER JOIN orc_v o ON o.vendedor_id_firebird = f.vendedor_id_firebird
             LEFT JOIN dash_vendedores vend ON vend.id_firebird = COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird) AND vend.tenant_id = $1
+            WHERE 1=1 ${getActiveSellerClause('vend')}
             ORDER BY vendas DESC, orcamentos_valor DESC
             LIMIT 15
         `;
@@ -660,6 +662,7 @@ router.get('/sales/commercial-kpis', async (req, res, next) => {
               ${cf.clause}
               ${gf.clause}
               ${mf.clause}
+              ${getActiveSellerClause('vend')}
             GROUP BY v.vendedor_id_firebird, vend.nome
             ORDER BY vendas DESC
             LIMIT 10
@@ -674,6 +677,7 @@ router.get('/sales/commercial-kpis', async (req, res, next) => {
               ${df.clause}
               ${vf.clause}
               ${cf.clause}
+              ${getActiveSellerClause('vend')}
             GROUP BY v.vendedor_id_firebird, vend.nome
             ORDER BY vendas DESC
             LIMIT 10
@@ -881,6 +885,7 @@ router.get('/sales/sellers', async (req, res, next) => {
                   ${salesFilter}
                   ${df.clause}
                   ${vf.clause}
+                  ${getActiveSellerClause('vend')}
                 GROUP BY vend.id_firebird, vend.nome
                 ORDER BY faturamento DESC
             `, [tenantId, startStr, endStr, ...df.params, ...vf.params]),
@@ -1836,6 +1841,7 @@ router.get('/customer/list', async (req, res, next) => {
                 SELECT DISTINCT vd.id_firebird as id, TRIM(vd.nome) as nome
                 FROM dash_vendedores vd
                 WHERE vd.tenant_id = $1 AND vd.nome IS NOT NULL AND TRIM(vd.nome) != ''
+                  ${getActiveSellerClause('vd')}
                   AND EXISTS (SELECT 1 FROM dash_vendas vx WHERE vx.tenant_id = vd.tenant_id AND vx.vendedor_id_firebird = vd.id_firebird)
                 ORDER BY 2 ASC
             `, [tenantId])
@@ -2401,6 +2407,7 @@ router.get('/comparative/summary', async (req, res, next) => {
                     SUM(vc.custo_real) AS custo
                 FROM vc
                 LEFT JOIN dash_vendedores vend ON vend.id_firebird = vc.vendedor_id_firebird AND vend.tenant_id = $1
+                WHERE 1=1 ${getActiveSellerClause('vend')}
                 GROUP BY vc.vendedor_id_firebird, TRIM(vend.nome)
                 ORDER BY vendas DESC
                 LIMIT 15
@@ -2929,6 +2936,7 @@ router.get('/goals/summary', async (req, res, next) => {
                  AND m.tipo IN ('vendedor_fat', 'vendedor')
                  AND mvm.marca_id = ANY($${sellerGoalsParams.length + 1}::int[])
                  ${sellerGoalsExtra}
+                 ${resolvedSellerId === null ? getActiveSellerClause('vend') : ''}
                GROUP BY m.referencia_id, vend.nome`
             : `SELECT
                     sub.vendedor_id,
@@ -2951,6 +2959,7 @@ router.get('/goals/summary', async (req, res, next) => {
                    GROUP BY m.referencia_id, ym
                ) sub
                LEFT JOIN dash_vendedores vend ON vend.tenant_id = $1 AND vend.id_firebird = sub.vendedor_id
+               WHERE 1=1 ${resolvedSellerId === null ? getActiveSellerClause('vend') : ''}
                GROUP BY sub.vendedor_id, vend.nome`;
 
         const finalSellerGoalsParams = hasBrandScope
@@ -2999,6 +3008,7 @@ router.get('/goals/summary', async (req, res, next) => {
                        AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
                        AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
                        ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
+                       ${resolvedSellerId === null ? getActiveSellerClause('vend') : ''}
                      GROUP BY v.vendedor_id_firebird, vend.nome`,
                     baseParams
                 )
@@ -3037,6 +3047,7 @@ router.get('/goals/summary', async (req, res, next) => {
                     LEFT JOIN dash_produtos p ON p.tenant_id = vi.tenant_id AND p.id_firebird = vi.produto_id_firebird
                     LEFT JOIN dash_marcas m ON m.tenant_id = p.tenant_id AND m.id_firebird = p.marca_id
                     WHERE vi.tenant_id = $1
+                      ${resolvedSellerId === null ? getActiveSellerClause('vend') : ''}
                       AND (
                           p.marca_id = ANY($${baseParams.length + 2}::int[])
                           OR ${sqlNormalizeBrand(`COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(m.nome), ''), NULLIF(TRIM(p.marca), ''))`)} = ANY($${baseParams.length + 1}::text[])
@@ -3251,21 +3262,23 @@ router.get('/goals/summary', async (req, res, next) => {
     }
 });
 
-// GET /api/bi/goals/seller-details?vendedor_id=X&ano=2026&depto_id=...
+// GET /api/bi/goals/seller-details?vendedor_id=X|todos&ano=2026&depto_id=...
 router.get('/goals/seller-details', async (req, res, next) => {
     try {
         const tenantId = req.tenant.id;
-        const vendedorId = parseInt(req.query.vendedor_id, 10);
+        const rawVendedor = String(req.query.vendedor_id || 'todos').trim().toLowerCase();
+        const isAllSellers = !rawVendedor || rawVendedor === 'todos' || rawVendedor === 'todas' || rawVendedor === 'all';
+        const vendedorId = isAllSellers ? null : parseInt(rawVendedor, 10);
         const ano = parseInt(req.query.ano || new Date().getUTCFullYear(), 10);
         const deptoId = req.query.depto_id;
 
-        if (!Number.isFinite(vendedorId) || !Number.isFinite(ano)) {
+        if ((!isAllSellers && !Number.isFinite(vendedorId)) || !Number.isFinite(ano)) {
             return res.status(400).json({ error: 'vendedor_id e ano são obrigatórios.' });
         }
 
         // Fail-closed RLS de vendedor
         const allowedSellers = req.user?.allowedSellers;
-        if (Array.isArray(allowedSellers) && !allowedSellers.map(Number).includes(vendedorId)) {
+        if (Array.isArray(allowedSellers) && !isAllSellers && !allowedSellers.map(Number).includes(vendedorId)) {
             return res.status(403).json({
                 error: 'Acesso negado: você não tem permissão para consultar metas de outro vendedor (RLS).',
                 code: 'FORBIDDEN_RLS_SELLER',
@@ -3278,13 +3291,233 @@ router.get('/goals/seller-details', async (req, res, next) => {
 
         const yearStart = `${ano}-01-01 00:00:00+00:00`;
         const yearEnd = `${ano}-12-31 23:59:59+00:00`;
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const round1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
 
-        const [regras, brandLookup] = await Promise.all([
-            getRegrasMarcasMetas(tenantId),
-            buildTenantBrandLookup(tenantId),
-        ]);
-
+        const regras = await getRegrasMarcasMetas(tenantId);
         const salesFilter = cfopUtil.getSalesFilterClause('v');
+
+        // ── VISÃO CONSOLIDADA ("TODOS OS VENDEDORES") ──
+        if (isAllSellers) {
+            const df = buildDeptoFilter(deptoId, 4, 'v');
+            const vf = buildVendedorFilter(null, 4 + df.params.length, 'v', allowedSellers);
+            const salesParams = [tenantId, yearStart, yearEnd, ...df.params, ...vf.params];
+
+            const dfDev = buildDeptoFilter(deptoId, 4, 'v2');
+            const vfDev = buildVendedorFilter(null, 4 + dfDev.params.length, 'v2', allowedSellers);
+            const devParams = [tenantId, yearStart, yearEnd, ...dfDev.params, ...vfDev.params];
+
+            const hasAllowedSellers = Array.isArray(allowedSellers);
+            const deptoNum = deptoId && deptoId !== 'todas' && deptoId !== 'all' ? parseInt(deptoId, 10) : null;
+            const storeGoalParams = [tenantId, ano];
+            let storeDeptoClause = '';
+            if (Number.isFinite(deptoNum)) {
+                storeGoalParams.push(deptoNum);
+                storeDeptoClause = ` AND referencia_id = $3`;
+            }
+
+            const [
+                storeGoalsRes,
+                sellerGoalsRes,
+                monthlyTotalSalesRes,
+                monthlyTotalDevsRes,
+                monthlyBySellerSalesRes,
+                monthlyBySellerDevsRes,
+                activeSellersRes,
+            ] = await Promise.all([
+                !hasAllowedSellers
+                    ? db.query(
+                        `SELECT
+                            EXTRACT(MONTH FROM data_referencia AT TIME ZONE 'UTC')::int AS mes,
+                            COALESCE(SUM(valor_meta), 0)::numeric(15,2) AS meta_loja
+                         FROM dash_metas_dashboard
+                         WHERE tenant_id = $1
+                           AND tipo IN ('loja_fat', 'loja')
+                           AND EXTRACT(YEAR FROM data_referencia AT TIME ZONE 'UTC') = $2
+                           ${storeDeptoClause}
+                         GROUP BY 1`,
+                        storeGoalParams
+                    )
+                    : Promise.resolve({ rows: [] }),
+                db.query(
+                    `SELECT
+                        EXTRACT(MONTH FROM m.data_referencia AT TIME ZONE 'UTC')::int AS mes,
+                        m.referencia_id AS vendedor_id,
+                        MAX(m.valor_meta)::numeric(15,2) AS meta_direta,
+                        COALESCE(SUM(mvm.valor_meta), 0)::numeric(15,2) AS meta_marcas
+                     FROM dash_metas_dashboard m
+                     LEFT JOIN dash_vendedores vd ON vd.tenant_id = m.tenant_id AND vd.id_firebird = m.referencia_id
+                     LEFT JOIN dash_metas_vendedor_marca mvm
+                       ON mvm.tenant_id = m.tenant_id AND mvm.meta_vendedor_id = m.id
+                      AND mvm.ano = $2 AND mvm.mes = EXTRACT(MONTH FROM m.data_referencia AT TIME ZONE 'UTC')::int
+                     WHERE m.tenant_id = $1
+                       AND m.tipo IN ('vendedor_fat', 'vendedor')
+                       AND EXTRACT(YEAR FROM m.data_referencia AT TIME ZONE 'UTC') = $2
+                       ${getActiveSellerClause('vd')}
+                     GROUP BY 1, 2`,
+                    [tenantId, ano]
+                ),
+                db.query(
+                    `SELECT
+                        EXTRACT(MONTH FROM COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) AT TIME ZONE 'UTC')::int AS mes,
+                        COALESCE(SUM(v.valor_total - COALESCE(v.valor_desconto, 0)), 0)::numeric(15,2) AS realizado
+                     FROM dash_vendas v
+                     WHERE v.tenant_id = $1
+                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                       ${salesFilter} ${df.clause} ${vf.clause}
+                     GROUP BY 1`,
+                    salesParams
+                ),
+                regras.deduzir_devolucoes_meta
+                    ? db.query(
+                        `SELECT
+                            EXTRACT(MONTH FROM d.data_devolucao AT TIME ZONE 'UTC')::int AS mes,
+                            COALESCE(SUM(d.valor), 0)::numeric(15,2) AS total_dev
+                         FROM dash_devolucoes d
+                         LEFT JOIN dash_vendas v2 ON v2.tenant_id = d.tenant_id AND v2.id_firebird = d.venda_id_firebird
+                         WHERE d.tenant_id = $1
+                           AND d.data_devolucao >= $2 AND d.data_devolucao <= $3
+                           ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+                           ${dfDev.clause} ${vfDev.clause}
+                         GROUP BY 1`,
+                        devParams
+                    )
+                    : Promise.resolve({ rows: [] }),
+                db.query(
+                    `SELECT
+                        EXTRACT(MONTH FROM COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) AT TIME ZONE 'UTC')::int AS mes,
+                        v.vendedor_id_firebird AS vendedor_id,
+                        COALESCE(SUM(v.valor_total - COALESCE(v.valor_desconto, 0)), 0)::numeric(15,2) AS realizado
+                     FROM dash_vendas v
+                     LEFT JOIN dash_vendedores vd ON vd.tenant_id = v.tenant_id AND vd.id_firebird = v.vendedor_id_firebird
+                     WHERE v.tenant_id = $1
+                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                       ${salesFilter} ${df.clause} ${vf.clause} ${getActiveSellerClause('vd')}
+                     GROUP BY 1, 2`,
+                    salesParams
+                ),
+                regras.deduzir_devolucoes_meta
+                    ? db.query(
+                        `SELECT
+                            EXTRACT(MONTH FROM d.data_devolucao AT TIME ZONE 'UTC')::int AS mes,
+                            v2.vendedor_id_firebird AS vendedor_id,
+                            COALESCE(SUM(d.valor), 0)::numeric(15,2) AS total_dev
+                         FROM dash_devolucoes d
+                         JOIN dash_vendas v2 ON v2.tenant_id = d.tenant_id AND v2.id_firebird = d.venda_id_firebird
+                         LEFT JOIN dash_vendedores vd ON vd.tenant_id = d.tenant_id AND vd.id_firebird = v2.vendedor_id_firebird
+                         WHERE d.tenant_id = $1
+                           AND d.data_devolucao >= $2 AND d.data_devolucao <= $3
+                           ${cfopUtil.getDevolucaoNfFilterClause('v2', 'd')}
+                           ${dfDev.clause} ${vfDev.clause} ${getActiveSellerClause('vd')}
+                         GROUP BY 1, 2`,
+                        devParams
+                    )
+                    : Promise.resolve({ rows: [] }),
+                db.query(
+                    `SELECT id_firebird AS id, TRIM(nome) AS nome
+                     FROM dash_vendedores vd
+                     WHERE vd.tenant_id = $1 AND vd.nome IS NOT NULL AND TRIM(vd.nome) <> ''
+                       ${getActiveSellerClause('vd')}`,
+                    [tenantId]
+                ),
+            ]);
+
+            const allowedSet = hasAllowedSellers ? new Set(allowedSellers.map(Number)) : null;
+            const sellerNameMap = new Map();
+            for (const s of activeSellersRes.rows) {
+                sellerNameMap.set(Number(s.id), s.nome);
+            }
+
+            const storeGoalByMonth = new Map();
+            for (const r of storeGoalsRes.rows) {
+                storeGoalByMonth.set(Number(r.mes), parseFloat(r.meta_loja || 0));
+            }
+
+            const sellerGoalByMonthSeller = new Map();
+            const sumSellersGoalByMonth = new Map();
+            for (const r of sellerGoalsRes.rows) {
+                const m = Number(r.mes);
+                const sid = Number(r.vendedor_id);
+                if (allowedSet && !allowedSet.has(sid)) continue;
+                const md = parseFloat(r.meta_direta || 0);
+                const mm = parseFloat(r.meta_marcas || 0);
+                const val = md > 0 ? md : mm;
+                sellerGoalByMonthSeller.set(`${m}:${sid}`, val);
+                sumSellersGoalByMonth.set(m, round2((sumSellersGoalByMonth.get(m) || 0) + val));
+            }
+
+            const totalSalesByMonth = new Map();
+            for (const r of monthlyTotalSalesRes.rows) {
+                totalSalesByMonth.set(Number(r.mes), parseFloat(r.realizado || 0));
+            }
+            for (const r of monthlyTotalDevsRes.rows) {
+                const m = Number(r.mes);
+                totalSalesByMonth.set(m, round2((totalSalesByMonth.get(m) || 0) - parseFloat(r.total_dev || 0)));
+            }
+
+            const sellerSalesByMonth = new Map();
+            for (const r of monthlyBySellerSalesRes.rows) {
+                if (r.vendedor_id == null) continue;
+                const key = `${Number(r.mes)}:${Number(r.vendedor_id)}`;
+                sellerSalesByMonth.set(key, parseFloat(r.realizado || 0));
+            }
+            for (const r of monthlyBySellerDevsRes.rows) {
+                if (r.vendedor_id == null) continue;
+                const key = `${Number(r.mes)}:${Number(r.vendedor_id)}`;
+                sellerSalesByMonth.set(key, round2((sellerSalesByMonth.get(key) || 0) - parseFloat(r.total_dev || 0)));
+            }
+
+            const allMonths = [];
+            for (let m = 1; m <= 12; m++) {
+                const storeMeta = round2(storeGoalByMonth.get(m) || 0);
+                const sellersSumMeta = round2(sumSellersGoalByMonth.get(m) || 0);
+                const meta = (!hasAllowedSellers && storeMeta > 0) ? storeMeta : sellersSumMeta;
+                const realizado = round2(totalSalesByMonth.get(m) || 0);
+                const atingimento_pct = meta > 0 ? round1((realizado / meta) * 100) : 0;
+
+                // Quebra mensal por vendedor ativo
+                const sellerIdsMonth = new Set();
+                for (const sid of sellerNameMap.keys()) {
+                    if (allowedSet && !allowedSet.has(sid)) continue;
+                    const sMeta = sellerGoalByMonthSeller.get(`${m}:${sid}`) || 0;
+                    const sReal = sellerSalesByMonth.get(`${m}:${sid}`) || 0;
+                    if (sMeta > 0 || Math.abs(sReal) > 0.01) {
+                        sellerIdsMonth.add(sid);
+                    }
+                }
+                const vendedores = Array.from(sellerIdsMonth)
+                    .map((sid) => {
+                        const sMeta = round2(sellerGoalByMonthSeller.get(`${m}:${sid}`) || 0);
+                        const sReal = round2(sellerSalesByMonth.get(`${m}:${sid}`) || 0);
+                        return {
+                            vendedor_id: sid,
+                            nome: sellerNameMap.get(sid) || `Vendedor #${sid}`,
+                            meta: sMeta,
+                            realizado: sReal,
+                            atingimento_pct: sMeta > 0 ? round1((sReal / sMeta) * 100) : 0,
+                        };
+                    })
+                    .sort((a, b) => b.realizado - a.realizado || b.meta - a.meta);
+
+                allMonths.push({
+                    mes: m,
+                    ano,
+                    meta,
+                    realizado,
+                    atingimento_pct,
+                    marcas: [],
+                    vendedores,
+                });
+            }
+
+            setCache(cacheKey, allMonths, 60);
+            return res.json(allMonths);
+        }
+
+        // ── VISÃO INDIVIDUAL DE UM VENDEDOR ──
+        const brandLookup = await buildTenantBrandLookup(tenantId);
         const df = buildDeptoFilter(deptoId, 5, 'v');
         const dfDev = buildDeptoFilter(deptoId, 5, 'v2');
 
@@ -3415,9 +3648,6 @@ router.get('/goals/seller-details', async (req, res, next) => {
                 )
                 : Promise.resolve({ rows: [] }),
         ]);
-
-        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
-        const round1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
 
         const goalByMonth = new Map();
         for (const r of monthlyGoalsRes.rows) {
@@ -5063,6 +5293,7 @@ router.get('/seller/summary', async (req, res, next) => {
                 FULL OUTER JOIN orc_v o ON o.vendedor_id_firebird = f.vendedor_id_firebird
                 LEFT JOIN dash_vendedores vend ON vend.id_firebird = COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird) AND vend.tenant_id = $1
                 WHERE COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird) IS NOT NULL
+                  ${getActiveSellerClause('vend')}
                 ORDER BY valor_efetivado DESC, orcamentos_valor DESC
             `, orcRankParams)
         ]);

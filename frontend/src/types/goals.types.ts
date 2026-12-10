@@ -48,6 +48,24 @@ export interface MonthlyGoalBrandItem {
   atingimento_pct: number;
 }
 
+export interface MonthlyGoalSellerItem {
+  vendedor_id: number;
+  nome: string;
+  meta: number;
+  realizado: number;
+  atingimento_pct: number;
+}
+
+export interface GoalSellerItem {
+  id: number;
+  id_firebird?: number;
+  nome: string;
+  ativo?: boolean;
+  ativo_dashboard?: boolean;
+  ativo_efetivo?: boolean;
+  ultima_venda?: string | null;
+}
+
 export interface MonthlyGoalDetail {
   mes: number;
   ano: number;
@@ -55,6 +73,7 @@ export interface MonthlyGoalDetail {
   realizado: number;
   atingimento_pct: number;
   marcas: MonthlyGoalBrandItem[];
+  vendedores?: MonthlyGoalSellerItem[];
 }
 
 export interface SellerBrandProductRow {

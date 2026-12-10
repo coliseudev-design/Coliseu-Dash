@@ -5,7 +5,7 @@ import { Radar360Response, CustomerAnalyticsResponse } from '../types/customer.t
 import { FinancialDashboardResponse } from '../types/financial.types';
 import { SupplierAnalyticsResponse } from '../types/supplier.types';
 import { ComparativeAnalysisResponse } from '../types/comparative.types';
-import { GoalsResponse, MonthlyGoalDetail, SellerBrandProductRow, MarcasMetasConfigResponse, RegrasMarcasMetas } from '../types/goals.types';
+import { GoalsResponse, MonthlyGoalDetail, SellerBrandProductRow, MarcasMetasConfigResponse, RegrasMarcasMetas, GoalSellerItem } from '../types/goals.types';
 
 export const BIService = {
   // Inteligência de Vendas
@@ -128,7 +128,7 @@ export const BIService = {
     return data;
   },
 
-  getSellerGoalsDetails: async (vendedorId: number, ano: number, deptoId?: number): Promise<MonthlyGoalDetail[]> => {
+  getSellerGoalsDetails: async (vendedorId: number | 'todos', ano: number, deptoId?: number): Promise<MonthlyGoalDetail[]> => {
     const { data } = await api.get<MonthlyGoalDetail[]>(`/bi/goals/seller-details`, {
       params: { vendedor_id: vendedorId, ano, depto_id: deptoId }
     });
@@ -229,8 +229,15 @@ export const BIService = {
     const { data } = await api.get('/goals/brands', { params });
     return data;
   },
-  getSellersList: async () => {
-    const { data } = await api.get('/goals/sellers');
+  getSellersList: async (params?: { include_inactive?: boolean }): Promise<GoalSellerItem[]> => {
+    const queryParams = params && typeof params.include_inactive === 'boolean'
+      ? { include_inactive: params.include_inactive }
+      : undefined;
+    const { data } = await api.get('/goals/sellers', { params: queryParams });
+    return data;
+  },
+  toggleSellerStatus: async (sellerId: number, ativo_dashboard: boolean): Promise<{ ok: boolean; seller: GoalSellerItem }> => {
+    const { data } = await api.put(`/goals/sellers/${sellerId}/status`, { ativo_dashboard });
     return data;
   },
   getPromotersList: async () => {
