@@ -240,33 +240,45 @@ export default function ParametrosBi() {
         </div>
       </div>
 
-      {/* Navegação por Abas: Fiscal & CFOPs | Marcas & Metas */}
-      <div className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-1.5 shadow-[0_2px_10px_rgba(15,23,42,0.03)] w-full sm:w-fit">
+      {/* Navegação por Abas: Fiscal & CFOPs | Regras de Metas + Atalho direto para Cadastro de Metas */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-1.5 shadow-[0_2px_10px_rgba(15,23,42,0.03)] w-full sm:w-fit">
+          <button
+            type="button"
+            onClick={() => setActiveTab('fiscal')}
+            className={clsx(
+              'flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer',
+              activeTab === 'fiscal'
+                ? 'bg-slate-900 dark:bg-blue-600 text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            )}
+          >
+            <FileCheck2 size={15} />
+            <span>Fiscal & CFOPs</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('marcas_metas')}
+            className={clsx(
+              'flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer',
+              activeTab === 'marcas_metas'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            )}
+          >
+            <Target size={15} />
+            <span>Regras de Metas</span>
+          </button>
+        </div>
+
         <button
           type="button"
-          onClick={() => setActiveTab('fiscal')}
-          className={clsx(
-            'flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer',
-            activeTab === 'fiscal'
-              ? 'bg-slate-900 dark:bg-blue-600 text-white shadow-xs'
-              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-          )}
-        >
-          <FileCheck2 size={15} />
-          <span>Fiscal & CFOPs</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('marcas_metas')}
-          className={clsx(
-            'flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer',
-            activeTab === 'marcas_metas'
-              ? 'bg-emerald-600 text-white shadow-xs'
-              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-          )}
+          onClick={() => navigate('/bi/goals/manage')}
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-sm transition-colors cursor-pointer"
         >
           <Target size={15} />
-          <span>Marcas & Metas</span>
+          <span>Cadastrar Metas (Loja e Vendedores)</span>
+          <ArrowRight size={15} />
         </button>
       </div>
 

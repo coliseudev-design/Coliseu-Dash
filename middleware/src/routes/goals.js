@@ -194,6 +194,11 @@ router.get('/lojas', async (req, res, next) => {
              ORDER BY is_default DESC, nome ASC`,
             [tenantId]
         );
+        if (rows.length === 0) {
+            return res.json([
+                { id: 1, id_firebird: 1, depto_id: 1, nome: 'Loja Principal (Meta Geral)', is_default: true }
+            ]);
+        }
         res.json(rows);
     } catch (err) {
         next(err);
@@ -257,7 +262,7 @@ router.get('/list', async (req, res, next) => {
             nameSelect = `COALESCE(NULLIF(TRIM(b.nome), ''), 'Marca #' || m.referencia_id)`;
         } else if (tipoEntidade === 'loja') {
             nameJoin = `LEFT JOIN dash_filiais f ON f.tenant_id = m.tenant_id AND f.depto_id = m.referencia_id`;
-            nameSelect = `COALESCE(NULLIF(TRIM(f.nome), ''), 'Filial #' || m.referencia_id)`;
+            nameSelect = `COALESCE(NULLIF(TRIM(f.nome), ''), CASE WHEN m.referencia_id = 1 THEN 'Loja Principal (Meta Geral)' ELSE 'Filial #' || m.referencia_id END)`;
         }
 
         const { rows } = await db.query(

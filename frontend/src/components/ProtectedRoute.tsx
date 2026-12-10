@@ -34,7 +34,14 @@ export default function ProtectedRoute({ permission, children }: ProtectedRouteP
 
   if (
     permission === 'bi_goals' &&
-    (user.role === 'admin' || userPermissions.includes('bi_goals_seller') || userPermissions.includes('bi_goals_promoter') || userPermissions.includes('cadastro_metas'))
+    (user.role === 'admin' || userPermissions.includes('bi_goals_seller') || userPermissions.includes('cadastro_metas'))
+  ) {
+    return children;
+  }
+
+  if (
+    permission === 'cadastro_metas' &&
+    (user.role === 'admin' || userPermissions.includes('bi_goals'))
   ) {
     return children;
   }

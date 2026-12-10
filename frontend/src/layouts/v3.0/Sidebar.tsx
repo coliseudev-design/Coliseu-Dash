@@ -107,7 +107,10 @@ export default function Sidebar({ open, onClose, collapsed, onToggleCollapse }: 
       return user?.role === 'admin' || perms.includes('config_parametros') || perms.includes('usuarios')
     }
     if (moduleId === 'bi_goals') {
-      return user?.role === 'admin' || perms.includes('bi_goals') || perms.includes('bi_goals_seller') || perms.includes('bi_goals_promoter') || perms.includes('cadastro_metas')
+      return user?.role === 'admin' || perms.includes('bi_goals') || perms.includes('bi_goals_seller') || perms.includes('cadastro_metas')
+    }
+    if (moduleId === 'cadastro_metas') {
+      return user?.role === 'admin' || perms.includes('cadastro_metas') || perms.includes('bi_goals')
     }
     return perms.includes(moduleId)
   }
