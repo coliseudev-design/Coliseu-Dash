@@ -208,7 +208,7 @@ ALTER TABLE dash_vendas_itens ADD COLUMN IF NOT EXISTS chave_nfe VARCHAR(50) DEF
 ALTER TABLE dash_vendas_itens ALTER COLUMN produto_id_firebird DROP NOT NULL;
 
 -- Migration 005: Aumentar limites VARCHAR apenas se ainda estiverem abaixo do tamanho alvo (evita lock exclusivo e drop desnecessário da MV)
-DO $
+DO $$
 BEGIN
     IF EXISTS (
         SELECT 1 FROM information_schema.columns
@@ -235,7 +235,7 @@ BEGIN
         ALTER TABLE dash_vendas_itens ALTER COLUMN marca     TYPE VARCHAR(255);
         ALTER TABLE dash_vendas_itens ALTER COLUMN categoria TYPE VARCHAR(255);
     END IF;
-END $;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_dash_vend_itens_venda ON dash_vendas_itens(tenant_id, venda_id_firebird);
 CREATE INDEX IF NOT EXISTS idx_dash_vend_itens_prod ON dash_vendas_itens(tenant_id, produto_id_firebird);
