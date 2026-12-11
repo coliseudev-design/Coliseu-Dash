@@ -7,6 +7,7 @@ const logger = require('../config/logger');
 const { invalidateTenant } = require('../config/cache');
 const { invalidateTenantSettingsCache } = require('../utils/tenantSettings');
 const { syncFiscalCargasToVendas } = require('../utils/fiscalVendasSync');
+const { RETURN_CFOPS } = require('../utils/cfop');
 
 const lastAnalyzeByTable = new Map();
 const ANALYZE_THROTTLE_MS = 10 * 60 * 1000;
@@ -408,15 +409,20 @@ router.post('/:tabela', async (req, res) => {
                 const especieUpper = String(row['especie'] || '').toUpperCase();
                 const parsedEs = parseInt(row['es'], 10);
                 const parsedProcesso = parseInt(row['processo'], 10);
-                // Somente inverte sinal quando for explicitamente devolução/entrada (es=2 ou processo=2),
-                // ou fallback por espécie apenas quando o worker legado não envia processo=1.
-                // Nunca negativar uma venda normal (processo=1, es!=2) apenas porque a forma de pagamento contém GARANTIA.
+                const parsedCfop = parseInt(String(row['cfop'] || '').replace(/\D/g, ''), 10);
+                const isReturnCfop = parsedProcesso !== 9 && Number.isFinite(parsedCfop) && RETURN_CFOPS.includes(parsedCfop);
+                // Invert sign for explicit returns (es=2, processo=2, or customer return CFOP like 1202/2202),
+                // or legacy fallback by especie when worker does not send processo=1.
                 const isDevolucao = parsedEs === 2 ||
                                     parsedProcesso === 2 ||
+                                    isReturnCfop ||
                                     (parsedProcesso !== 1 && (especieUpper.includes('DEVOLUCAO') || especieUpper.includes('GARANTIA')));
                 if (isDevolucao) {
                     realVal = -Math.abs(realVal);
                     custo = -Math.abs(custo);
+                    if (isReturnCfop && parsedProcesso !== 2) {
+                        row['processo'] = 2;
+                    }
                 }
 
                 row['valor_total'] = realVal;

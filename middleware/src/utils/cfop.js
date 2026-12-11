@@ -23,10 +23,48 @@ const TRANSFER_CFOPS = [
     2151, 2152, 2155, 2156
 ];
 
-// CFOPs não comerciais excluídos no Modo Gerencial (transferências + remessa p/ conserto interestadual 6915)
+// Non-commercial CFOPs excluded in Gerencial mode (transfers, bonuses, demos, repairs, returns of demo/repair, losses)
 const NON_COMMERCIAL_GERENCIAL_CFOPS = [
     ...TRANSFER_CFOPS,
-    6915
+    5901, 6901,
+    5908, 6908,
+    5910, 6910,
+    5911, 6911,
+    5912, 6912,
+    5913, 6913, 1913, 2913,
+    5914, 6914,
+    5915, 6915,
+    5916, 6916,
+    5920, 6920,
+    5921, 6921,
+    5923, 6923,
+    5927
+];
+
+// Non-commercial operation nature patterns excluded in Gerencial mode (preserves export sales CFOP 5501)
+const NON_COMMERCIAL_NATUREZA_PATTERNS = [
+    '%TRANSF%',
+    '%SIMPLES REMESSA%',
+    '%REMESSA PARA TRANSP%',
+    '%REMESSA P/ TRANSP%',
+    '%REMESSA%CONSERTO%',
+    '%REMESSA%GARANTIA%',
+    '%REMESSA%GARARNTIA%',
+    '%REMESSA%TROCA%',
+    '%REMESSA%COMODATO%',
+    '%COMODATO%',
+    '%REMESSA%INDUSTRIALIZ%',
+    '%DEMONSTR%',
+    '%DEMOSTRA%',
+    '%RETORNO%',
+    '%BONIFIC%',
+    '%DOACAO%',
+    '%DOAÇÃO%',
+    '%BRINDE%',
+    '%OUTRA SAIDA%',
+    '%OUTRAS SAIDAS%',
+    '%OUTRA SAÍDA%',
+    '%OUTRAS SAÍDAS%'
 ];
 
 // Status excluídos do faturamento
@@ -130,6 +168,29 @@ function getDevolucaoNfFilterClause(vendaAlias = 'v2', devAlias = 'd') {
 }
 
 /**
+ * Builds the SQL filter excluding non-commercial operation natures in Gerencial mode.
+ */
+function getNonCommercialNaturezaFilterClause(tableAlias = 'v') {
+    const prefix = (tableAlias !== undefined && tableAlias !== null && tableAlias !== '') ? `${tableAlias}.` : '';
+    const checks = NON_COMMERCIAL_NATUREZA_PATTERNS
+        .map((pattern) => `${prefix}natureza_operacao NOT ILIKE '${pattern}'`)
+        .join(' AND ');
+    return `AND (${prefix}natureza_operacao IS NULL OR (${checks}))`;
+}
+
+/**
+ * Fast Gerencial sales filter without dash_vendas_itens EXISTS subquery (used in customer aggregates).
+ */
+function getFastGerencialSalesClause(tableAlias = 'v') {
+    const prefix = (tableAlias !== undefined && tableAlias !== null && tableAlias !== '') ? `${tableAlias}.` : '';
+    return `AND COALESCE(${prefix}processo, 1) != 9
+      AND TRIM(${prefix}status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
+      AND ${prefix}status NOT ILIKE '%TRANSF%'
+      ${getNonCommercialNaturezaFilterClause(tableAlias)}
+      AND (${prefix}cfop IS NULL OR ${prefix}cfop NOT IN (${NON_COMMERCIAL_GERENCIAL_CFOPS.join(', ')}))`;
+}
+
+/**
  * STATUS_FILTER para Sistema Coliseu — alinhado ao ERP Gerência Geral (Modo Gerencial)
  * e ao espelho integral de NF-es emitidas (processo = 9) quando em Modo Fiscal.
  */
@@ -143,11 +204,7 @@ function getStatusFilterClause(tableAlias = 'v') {
         return `AND ${prefix}processo = 9 ${nfClause}`;
     }
 
-    return `AND COALESCE(${prefix}processo, 1) != 9
-      AND TRIM(${prefix}status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
-      AND ${prefix}status NOT ILIKE '%TRANSF%'
-      AND (${prefix}natureza_operacao IS NULL OR (${prefix}natureza_operacao NOT ILIKE '%TRANSF%' AND ${prefix}natureza_operacao NOT ILIKE '%SIMPLES REMESSA%'))
-      AND (${prefix}cfop IS NULL OR ${prefix}cfop NOT IN (${NON_COMMERCIAL_GERENCIAL_CFOPS.join(', ')}))
+    return `${getFastGerencialSalesClause(tableAlias)}
       AND (${prefix}especie IS NULL OR ${prefix}especie NOT ILIKE '%SEM PAGAMENTO%' OR EXISTS (
         SELECT 1 FROM dash_vendas_itens vi WHERE vi.venda_id_firebird = ${tableRef}id_firebird AND vi.tenant_id = ${tableRef}tenant_id
       )) ${nfClause}`;
@@ -165,11 +222,11 @@ function getSalesFilterClause(tableAlias = 'v') {
  * Expressão SQL para faturamento líquido por pedido.
  * valor_total = bruto (itens do estoque)
  * valor_desconto = desconto comercial em R$
- * Líquido = valor_total - valor_desconto
+ * Líquido = valor_total - valor_desconto (invertendo sinal defensivamente se devolução CFOP vier positiva sob processo=1)
  */
 function getFaturamentoExpr(tableAlias = 'v') {
     const prefix = tableAlias ? `${tableAlias}.` : '';
-    return `(${prefix}valor_total - COALESCE(${prefix}valor_desconto, 0))`;
+    return `(CASE WHEN COALESCE(${prefix}processo, 1) = 1 AND ${prefix}cfop IN (${RETURN_CFOPS.join(', ')}) AND ${prefix}valor_total > 0 THEN -(${prefix}valor_total - COALESCE(${prefix}valor_desconto, 0)) ELSE (${prefix}valor_total - COALESCE(${prefix}valor_desconto, 0)) END)`;
 }
 
 /**
@@ -186,12 +243,15 @@ module.exports = {
     RETURN_CFOPS,
     TRANSFER_CFOPS,
     NON_COMMERCIAL_GERENCIAL_CFOPS,
+    NON_COMMERCIAL_NATUREZA_PATTERNS,
     SALES_STATUS_EXCLUDE,
     isOnlyNfSalesActive,
     getActiveCfopsKey,
     getNfFilterClause,
     getDevolucaoNfFilterClause,
     getCfopFilterClause,
+    getNonCommercialNaturezaFilterClause,
+    getFastGerencialSalesClause,
     getStatusFilterClause,
     getSalesFilterClause,
     getFaturamentoExpr,

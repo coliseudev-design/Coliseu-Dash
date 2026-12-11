@@ -79,7 +79,8 @@ async function initMainDatabase() {
                     { name: '008', file: '008_usuario_multiplos_grupos.sql' },
                     { name: '009', file: '009_grupo_vendedores.sql' },
                     { name: '010', file: '010_desconto_item.sql' },
-                    { name: '011', file: '011_fiscal_and_tenant_settings.sql' }
+                    { name: '011', file: '011_fiscal_and_tenant_settings.sql' },
+                    { name: '012', file: '012_normalize_positive_returns.sql' }
                 ];
 
                 for (const mig of migrations) {

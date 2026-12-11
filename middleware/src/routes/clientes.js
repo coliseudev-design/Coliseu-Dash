@@ -34,11 +34,7 @@ router.get('/lista', async (req, res, next) => {
 
         const fastSalesClause = cfopUtil.isOnlyNfSalesActive()
             ? cfopUtil.getSalesFilterClause('v')
-            : `AND COALESCE(v.processo, 1) != 9
-               AND TRIM(v.status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
-               AND v.status NOT ILIKE '%TRANSF%'
-               AND (v.natureza_operacao IS NULL OR (v.natureza_operacao NOT ILIKE '%TRANSF%' AND v.natureza_operacao NOT ILIKE '%SIMPLES REMESSA%'))
-               AND (v.cfop IS NULL OR v.cfop NOT IN (${cfopUtil.NON_COMMERCIAL_GERENCIAL_CFOPS.join(', ')}))`;
+            : cfopUtil.getFastGerencialSalesClause('v');
 
         let binds = [tenantId];
         let bIdx = 2;
@@ -200,11 +196,7 @@ router.get('/analytics-full', async (req, res, next) => {
         const salesFilter = cfopUtil.getSalesFilterClause('v');
         const fastSalesClause = cfopUtil.isOnlyNfSalesActive()
             ? salesFilter
-            : `AND COALESCE(v.processo, 1) != 9
-               AND TRIM(v.status) IN ('FATURADO', 'FINALIZADO', 'PROCESSADO')
-               AND v.status NOT ILIKE '%TRANSF%'
-               AND (v.natureza_operacao IS NULL OR (v.natureza_operacao NOT ILIKE '%TRANSF%' AND v.natureza_operacao NOT ILIKE '%SIMPLES REMESSA%'))
-               AND (v.cfop IS NULL OR v.cfop NOT IN (${cfopUtil.NON_COMMERCIAL_GERENCIAL_CFOPS.join(', ')}))`;
+            : cfopUtil.getFastGerencialSalesClause('v');
 
         const needsCidadeJoin = Boolean(cidade && cidade !== 'todas' && cidade !== 'all' && cidade !== 'TODOS');
 
