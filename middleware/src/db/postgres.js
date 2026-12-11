@@ -181,6 +181,18 @@ async function checkConnection() {
             logger.warn('[DB] Aviso ao aplicar migration 012_metas_e_marcas', { erro: mig012Err.message });
         }
 
+        // Migration 013: Normaliza devolucoes de venda (CFOPs de devolucao) gravadas com sinal positivo sob processo=1
+        try {
+            const mig013Path = path.join(__dirname, 'migrations', '013_normalize_positive_returns.sql');
+            if (fs.existsSync(mig013Path)) {
+                const mig013Sql = fs.readFileSync(mig013Path, 'utf8');
+                await pool.query(mig013Sql);
+                logger.info('[DB] Migration 013_normalize_positive_returns verificada/aplicada com sucesso.');
+            }
+        } catch (mig013Err) {
+            logger.warn('[DB] Aviso ao aplicar migration 013_normalize_positive_returns', { erro: mig013Err.message });
+        }
+
         bootstrapDone = true;
         logger.info('[DB] Bootstrap de colunas verificado com sucesso.');
     } catch (migErr) {
