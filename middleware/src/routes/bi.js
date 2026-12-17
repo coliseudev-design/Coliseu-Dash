@@ -4926,6 +4926,69 @@ router.get('/seller/summary', async (req, res, next) => {
             ? '(CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))'
             : cfopUtil.getFaturamentoExpr('v');
 
+        // Helper reutilizável para ratear desconto do cabeçalho proporcionalmente aos itens quando filtrado por marca
+        const buildFunnelAggSql = ({ dateExpr, statusAndWhere, headerFilters, itemFilter, positiveCountOnly, groupBySeller, qtdAlias, valAlias }) => {
+            const countExpr = positiveCountOnly
+                ? (needsItemJoin
+                    ? 'COUNT(DISTINCT CASE WHEN COALESCE(ip.processo, 1) != 2 AND COALESCE(ip.valor_total, 0) >= 0 THEN ip.id_firebird END)'
+                    : `COUNT(DISTINCT CASE WHEN ${isPositiveSaleCond} THEN v.id_firebird END)`)
+                : (needsItemJoin ? 'COUNT(DISTINCT ip.id_firebird)' : 'COUNT(DISTINCT v.id_firebird)');
+
+            if (!needsItemJoin) {
+                return `
+                    SELECT
+                        ${groupBySeller ? 'v.vendedor_id_firebird,' : ''}
+                        ${countExpr} AS ${qtdAlias},
+                        COALESCE(SUM(${cfopUtil.getFaturamentoExpr('v')}), 0) AS ${valAlias}
+                    FROM dash_vendas v
+                    ${needsCidadeJoin ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : ''}
+                    WHERE v.tenant_id = $1
+                      AND ${dateExpr} >= $2
+                      AND ${dateExpr} <= $3
+                      ${statusAndWhere}
+                      ${headerFilters}
+                    ${groupBySeller ? 'GROUP BY v.vendedor_id_firebird' : ''}
+                `;
+            }
+
+            const mfIp = itemFilter.replace(/\bvi\./g, 'ip.').replace(/\bp\.marca\b/g, 'ip.p_marca');
+            return `
+                SELECT
+                    ${groupBySeller ? 'ip.vendedor_id_firebird,' : ''}
+                    ${countExpr} AS ${qtdAlias},
+                    COALESCE(SUM(ip.valor_rateado), 0) AS ${valAlias}
+                FROM (
+                    SELECT
+                        v.id_firebird,
+                        v.vendedor_id_firebird,
+                        v.valor_total,
+                        v.processo,
+                        vi.marca,
+                        p.marca AS p_marca,
+                        CASE
+                            WHEN SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY v.id_firebird) > 0 THEN
+                                (${cfopUtil.getFaturamentoExpr('v')}) * (
+                                    (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) /
+                                    SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY v.id_firebird)
+                                )
+                            ELSE
+                                (CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))
+                        END AS valor_rateado
+                    FROM dash_vendas v
+                    ${needsCidadeJoin ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : ''}
+                    JOIN dash_vendas_itens vi ON vi.venda_id_firebird = v.id_firebird AND vi.tenant_id = v.tenant_id
+                    LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
+                    WHERE v.tenant_id = $1
+                      AND ${dateExpr} >= $2
+                      AND ${dateExpr} <= $3
+                      ${statusAndWhere}
+                      ${headerFilters}
+                ) ip
+                WHERE 1=1 ${mfIp}
+                ${groupBySeller ? 'GROUP BY ip.vendedor_id_firebird' : ''}
+            `;
+        };
+
         // Query de faturamento principal com rateio proporcional de desconto do cabeçalho quando filtrado por marca
         const buildMainSalesSql = () => needsItemJoin ? `
             WITH vf AS MATERIALIZED (
@@ -5005,7 +5068,8 @@ router.get('/seller/summary', async (req, res, next) => {
             ...cfOrcRank.params,
             ...(hasItemFilter ? mfOrcRank.params : [])
         ];
-        const orcRankFilters = `${dfOrcRank.clause} ${vfOrcRank.clause} ${cfOrcRank.clause} ${hasItemFilter ? mfOrcRank.clause : ''}`;
+        const orcRankHeaderFilters = `${dfOrcRank.clause} ${vfOrcRank.clause} ${cfOrcRank.clause}`;
+        const orcRankItemFilter = hasItemFilter ? mfOrcRank.clause : '';
 
         const periodMonths = [];
         {
@@ -5258,33 +5322,28 @@ router.get('/seller/summary', async (req, res, next) => {
                 : Promise.resolve({ rows: [] }),
 
             // 12a. Orçamentos em Aberto (Data de Emissão)
-            db.query(`
-                SELECT 
-                    COUNT(DISTINCT v.id_firebird) AS orcamentos_qtd,
-                    COALESCE(SUM(${sellerValueExpr}), 0) AS orcamentos_valor
-                FROM dash_vendas v
-                ${salesJoins}
-                WHERE v.tenant_id = $1
-                  AND ${emissionDateExpr} >= $2
-                  AND ${emissionDateExpr} <= $3
-                  ${openBudgetClause}
-                  ${df.clause} ${vf.clause} ${cf.clause} ${mf.clause}
-            `, currParams),
+            db.query(buildFunnelAggSql({
+                dateExpr: emissionDateExpr,
+                statusAndWhere: openBudgetClause,
+                headerFilters: `${df.clause} ${vf.clause} ${cf.clause}`,
+                itemFilter: hasItemFilter ? mf.clause : '',
+                positiveCountOnly: false,
+                groupBySeller: false,
+                qtdAlias: 'orcamentos_qtd',
+                valAlias: 'orcamentos_valor'
+            }), currParams),
 
             // 12a-2. Pedidos Faturados Emitidos no Período (Data de Emissão) — compõe Total Emitido (Em Aberto + Faturado por Emissão)
-            db.query(`
-                SELECT
-                    COUNT(DISTINCT v.id_firebird) AS fat_emitidos_qtd,
-                    COALESCE(SUM(${sellerValueExpr}), 0) AS fat_emitidos_valor
-                FROM dash_vendas v
-                ${salesJoins}
-                WHERE v.tenant_id = $1
-                  AND ${emissionDateExpr} >= $2
-                  AND ${emissionDateExpr} <= $3
-                  ${salesFilter}
-                  AND ${isPositiveSaleCond}
-                  ${df.clause} ${vf.clause} ${cf.clause} ${mf.clause}
-            `, currParams),
+            db.query(buildFunnelAggSql({
+                dateExpr: emissionDateExpr,
+                statusAndWhere: `${salesFilter} AND ${isPositiveSaleCond}`,
+                headerFilters: `${df.clause} ${vf.clause} ${cf.clause}`,
+                itemFilter: hasItemFilter ? mf.clause : '',
+                positiveCountOnly: false,
+                groupBySeller: false,
+                qtdAlias: 'fat_emitidos_qtd',
+                valAlias: 'fat_emitidos_valor'
+            }), currParams),
 
             // 12b. Orçamentos Lista (Em Aberto por Data de Emissão)
             db.query(`
@@ -5309,46 +5368,40 @@ router.get('/seller/summary', async (req, res, next) => {
             // 12c. Ranking Comercial por Vendedor (Em Aberto Emissão | Total Emitido Emissão | Faturado Data Faturamento | Conversão R$ & Qtd)
             db.query(`
                 WITH fat_v AS (
-                    SELECT 
-                        v.vendedor_id_firebird,
-                        COUNT(DISTINCT CASE WHEN ${isPositiveSaleCond} THEN v.id_firebird END) AS pedidos_efetivados,
-                        COALESCE(SUM(${sellerValueExpr}), 0) AS valor_efetivado
-                    FROM dash_vendas v
-                    ${salesJoins}
-                    WHERE v.tenant_id = $1
-                      AND ${billingDateExpr} >= $2
-                      AND ${billingDateExpr} <= $3
-                      ${salesFilter} ${orcRankFilters}
-                    GROUP BY v.vendedor_id_firebird
+                    ${buildFunnelAggSql({
+                        dateExpr: billingDateExpr,
+                        statusAndWhere: salesFilter,
+                        headerFilters: orcRankHeaderFilters,
+                        itemFilter: orcRankItemFilter,
+                        positiveCountOnly: true,
+                        groupBySeller: true,
+                        qtdAlias: 'pedidos_efetivados',
+                        valAlias: 'valor_efetivado'
+                    })}
                 ),
                 orc_v AS (
-                    SELECT 
-                        v.vendedor_id_firebird,
-                        COUNT(DISTINCT v.id_firebird) AS orcamentos_qtd,
-                        COALESCE(SUM(${sellerValueExpr}), 0) AS orcamentos_valor
-                    FROM dash_vendas v
-                    ${salesJoins}
-                    WHERE v.tenant_id = $1
-                      AND ${emissionDateExpr} >= $2
-                      AND ${emissionDateExpr} <= $3
-                      ${openBudgetClause}
-                      ${orcRankFilters}
-                    GROUP BY v.vendedor_id_firebird
+                    ${buildFunnelAggSql({
+                        dateExpr: emissionDateExpr,
+                        statusAndWhere: openBudgetClause,
+                        headerFilters: orcRankHeaderFilters,
+                        itemFilter: orcRankItemFilter,
+                        positiveCountOnly: false,
+                        groupBySeller: true,
+                        qtdAlias: 'orcamentos_qtd',
+                        valAlias: 'orcamentos_valor'
+                    })}
                 ),
                 emit_fat_v AS (
-                    SELECT
-                        v.vendedor_id_firebird,
-                        COUNT(DISTINCT v.id_firebird) AS fat_emitidos_qtd,
-                        COALESCE(SUM(${sellerValueExpr}), 0) AS fat_emitidos_valor
-                    FROM dash_vendas v
-                    ${salesJoins}
-                    WHERE v.tenant_id = $1
-                      AND ${emissionDateExpr} >= $2
-                      AND ${emissionDateExpr} <= $3
-                      ${salesFilter}
-                      AND ${isPositiveSaleCond}
-                      ${orcRankFilters}
-                    GROUP BY v.vendedor_id_firebird
+                    ${buildFunnelAggSql({
+                        dateExpr: emissionDateExpr,
+                        statusAndWhere: `${salesFilter} AND ${isPositiveSaleCond}`,
+                        headerFilters: orcRankHeaderFilters,
+                        itemFilter: orcRankItemFilter,
+                        positiveCountOnly: false,
+                        groupBySeller: true,
+                        qtdAlias: 'fat_emitidos_qtd',
+                        valAlias: 'fat_emitidos_valor'
+                    })}
                 )
                 SELECT 
                     COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird, ef.vendedor_id_firebird) AS vendedor_id,
