@@ -4927,19 +4927,31 @@ router.get('/seller/summary', async (req, res, next) => {
             : cfopUtil.getFaturamentoExpr('v');
 
         // Helper reutilizável para ratear desconto do cabeçalho proporcionalmente aos itens quando filtrado por marca
-        const buildFunnelAggSql = ({ dateExpr, statusAndWhere, headerFilters, itemFilter, positiveCountOnly, groupBySeller, qtdAlias, valAlias }) => {
+        const buildFunnelAggSql = ({ dateExpr, statusAndWhere, headerFilters, itemFilter, positiveCountOnly, groupBySeller, qtdAlias, valAlias, mode = 'open' }) => {
             const countExpr = positiveCountOnly
                 ? (needsItemJoin
                     ? 'COUNT(DISTINCT CASE WHEN COALESCE(ip.processo, 1) != 2 AND COALESCE(ip.valor_total, 0) >= 0 THEN ip.id_firebird END)'
                     : `COUNT(DISTINCT CASE WHEN ${isPositiveSaleCond} THEN v.id_firebird END)`)
                 : (needsItemJoin ? 'COUNT(DISTINCT ip.id_firebird)' : 'COUNT(DISTINCT v.id_firebird)');
 
+            const extraSelectsNoJoin = mode === 'emitted_billed'
+                ? `,
+                        COUNT(DISTINCT CASE WHEN NOT (${billingDateExpr} >= $2 AND ${billingDateExpr} <= $3) THEN v.id_firebird END) AS fat_emitidos_pos_per_qtd,
+                        COALESCE(SUM(CASE WHEN NOT (${billingDateExpr} >= $2 AND ${billingDateExpr} <= $3) THEN (${cfopUtil.getFaturamentoExpr('v')}) ELSE 0 END), 0) AS fat_emitidos_pos_per_valor`
+                : mode === 'billed'
+                ? `,
+                        COUNT(DISTINCT CASE WHEN ${isPositiveSaleCond} AND NOT (${emissionDateExpr} >= $2 AND ${emissionDateExpr} <= $3) THEN v.id_firebird END) AS fat_periodos_ant_qtd,
+                        COALESCE(SUM(CASE WHEN ${isPositiveSaleCond} AND NOT (${emissionDateExpr} >= $2 AND ${emissionDateExpr} <= $3) THEN (${cfopUtil.getFaturamentoExpr('v')}) ELSE 0 END), 0) AS fat_periodos_ant_valor,
+                        COUNT(DISTINCT CASE WHEN NOT (${isPositiveSaleCond}) THEN v.id_firebird END) AS devolucoes_qtd,
+                        COALESCE(SUM(CASE WHEN NOT (${isPositiveSaleCond}) THEN (${cfopUtil.getFaturamentoExpr('v')}) ELSE 0 END), 0) AS devolucoes_valor`
+                : '';
+
             if (!needsItemJoin) {
                 return `
                     SELECT
                         ${groupBySeller ? 'v.vendedor_id_firebird,' : ''}
                         ${countExpr} AS ${qtdAlias},
-                        COALESCE(SUM(${cfopUtil.getFaturamentoExpr('v')}), 0) AS ${valAlias}
+                        COALESCE(SUM(${cfopUtil.getFaturamentoExpr('v')}), 0) AS ${valAlias}${extraSelectsNoJoin}
                     FROM dash_vendas v
                     ${needsCidadeJoin ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : ''}
                     WHERE v.tenant_id = $1
@@ -4951,18 +4963,33 @@ router.get('/seller/summary', async (req, res, next) => {
                 `;
             }
 
+            const ipPositiveCond = 'COALESCE(ip.processo, 1) != 2 AND COALESCE(ip.valor_total, 0) >= 0';
+            const extraSelectsJoin = mode === 'emitted_billed'
+                ? `,
+                    COUNT(DISTINCT CASE WHEN NOT (ip.billing_dt >= $2 AND ip.billing_dt <= $3) THEN ip.id_firebird END) AS fat_emitidos_pos_per_qtd,
+                    COALESCE(SUM(CASE WHEN NOT (ip.billing_dt >= $2 AND ip.billing_dt <= $3) THEN ip.valor_rateado ELSE 0 END), 0) AS fat_emitidos_pos_per_valor`
+                : mode === 'billed'
+                ? `,
+                    COUNT(DISTINCT CASE WHEN ${ipPositiveCond} AND NOT (ip.emission_dt >= $2 AND ip.emission_dt <= $3) THEN ip.id_firebird END) AS fat_periodos_ant_qtd,
+                    COALESCE(SUM(CASE WHEN ${ipPositiveCond} AND NOT (ip.emission_dt >= $2 AND ip.emission_dt <= $3) THEN ip.valor_rateado ELSE 0 END), 0) AS fat_periodos_ant_valor,
+                    COUNT(DISTINCT CASE WHEN NOT (${ipPositiveCond}) THEN ip.id_firebird END) AS devolucoes_qtd,
+                    COALESCE(SUM(CASE WHEN NOT (${ipPositiveCond}) THEN ip.valor_rateado ELSE 0 END), 0) AS devolucoes_valor`
+                : '';
+
             const mfIp = itemFilter.replace(/\bvi\./g, 'ip.').replace(/\bp\.marca\b/g, 'ip.p_marca');
             return `
                 SELECT
                     ${groupBySeller ? 'ip.vendedor_id_firebird,' : ''}
                     ${countExpr} AS ${qtdAlias},
-                    COALESCE(SUM(ip.valor_rateado), 0) AS ${valAlias}
+                    COALESCE(SUM(ip.valor_rateado), 0) AS ${valAlias}${extraSelectsJoin}
                 FROM (
                     SELECT
                         v.id_firebird,
                         v.vendedor_id_firebird,
                         v.valor_total,
                         v.processo,
+                        ${billingDateExpr} AS billing_dt,
+                        ${emissionDateExpr} AS emission_dt,
                         vi.marca,
                         p.marca AS p_marca,
                         CASE
@@ -4992,7 +5019,7 @@ router.get('/seller/summary', async (req, res, next) => {
         // Query de faturamento principal com rateio proporcional de desconto do cabeçalho quando filtrado por marca
         const buildMainSalesSql = () => needsItemJoin ? `
             WITH vf AS MATERIALIZED (
-                SELECT v.id_firebird, v.tenant_id, v.cliente_id_firebird, v.valor_total, v.processo, (${cfopUtil.getFaturamentoExpr('v')}) AS valor_liq
+                SELECT v.id_firebird, v.tenant_id, v.cliente_id_firebird, v.valor_total, v.processo, ${emissionDateExpr} AS emission_dt, (${cfopUtil.getFaturamentoExpr('v')}) AS valor_liq
                 FROM dash_vendas v
                 ${needsCidadeJoin ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : ''}
                 WHERE v.tenant_id = $1 AND ${billingDateExpr} >= $2 AND ${billingDateExpr} <= $3
@@ -5004,6 +5031,7 @@ router.get('/seller/summary', async (req, res, next) => {
                     vf.cliente_id_firebird,
                     vf.valor_total,
                     vf.processo,
+                    vf.emission_dt,
                     vi.marca,
                     p.marca AS p_marca,
                     CASE
@@ -5023,14 +5051,22 @@ router.get('/seller/summary', async (req, res, next) => {
             SELECT
                 COALESCE(SUM(ip.valor_rateado), 0) AS total_bruto,
                 COUNT(DISTINCT CASE WHEN COALESCE(ip.processo, 1) != 2 AND COALESCE(ip.valor_total, 0) >= 0 THEN ip.id_firebird END) AS total_pedidos,
-                COUNT(DISTINCT CASE WHEN COALESCE(ip.processo, 1) != 2 AND COALESCE(ip.valor_total, 0) >= 0 THEN ip.cliente_id_firebird END) AS clientes_ativos
+                COUNT(DISTINCT CASE WHEN COALESCE(ip.processo, 1) != 2 AND COALESCE(ip.valor_total, 0) >= 0 THEN ip.cliente_id_firebird END) AS clientes_ativos,
+                COUNT(DISTINCT CASE WHEN COALESCE(ip.processo, 1) != 2 AND COALESCE(ip.valor_total, 0) >= 0 AND NOT (ip.emission_dt >= $2 AND ip.emission_dt <= $3) THEN ip.id_firebird END) AS fat_periodos_ant_qtd,
+                COALESCE(SUM(CASE WHEN COALESCE(ip.processo, 1) != 2 AND COALESCE(ip.valor_total, 0) >= 0 AND NOT (ip.emission_dt >= $2 AND ip.emission_dt <= $3) THEN ip.valor_rateado ELSE 0 END), 0) AS fat_periodos_ant_valor,
+                COUNT(DISTINCT CASE WHEN COALESCE(ip.processo, 1) = 2 OR COALESCE(ip.valor_total, 0) < 0 THEN ip.id_firebird END) AS devolucoes_qtd,
+                COALESCE(SUM(CASE WHEN COALESCE(ip.processo, 1) = 2 OR COALESCE(ip.valor_total, 0) < 0 THEN ip.valor_rateado ELSE 0 END), 0) AS devolucoes_valor
             FROM ip
             WHERE 1=1 ${mf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.marca\b/g, 'ip.p_marca')}
         ` : `
             SELECT 
                 COALESCE(SUM(${cfopUtil.getFaturamentoExpr('v')}), 0) AS total_bruto,
                 COUNT(DISTINCT CASE WHEN ${isPositiveSaleCond} THEN v.id_firebird END) AS total_pedidos,
-                COUNT(DISTINCT CASE WHEN ${isPositiveSaleCond} THEN v.cliente_id_firebird END) AS clientes_ativos
+                COUNT(DISTINCT CASE WHEN ${isPositiveSaleCond} THEN v.cliente_id_firebird END) AS clientes_ativos,
+                COUNT(DISTINCT CASE WHEN ${isPositiveSaleCond} AND NOT (${emissionDateExpr} >= $2 AND ${emissionDateExpr} <= $3) THEN v.id_firebird END) AS fat_periodos_ant_qtd,
+                COALESCE(SUM(CASE WHEN ${isPositiveSaleCond} AND NOT (${emissionDateExpr} >= $2 AND ${emissionDateExpr} <= $3) THEN (${cfopUtil.getFaturamentoExpr('v')}) ELSE 0 END), 0) AS fat_periodos_ant_valor,
+                COUNT(DISTINCT CASE WHEN NOT (${isPositiveSaleCond}) THEN v.id_firebird END) AS devolucoes_qtd,
+                COALESCE(SUM(CASE WHEN NOT (${isPositiveSaleCond}) THEN (${cfopUtil.getFaturamentoExpr('v')}) ELSE 0 END), 0) AS devolucoes_valor
             FROM dash_vendas v
             ${needsCidadeJoin ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : ''}
             WHERE v.tenant_id = $1 AND ${billingDateExpr} >= $2 AND ${billingDateExpr} <= $3
@@ -5342,7 +5378,8 @@ router.get('/seller/summary', async (req, res, next) => {
                 positiveCountOnly: false,
                 groupBySeller: false,
                 qtdAlias: 'fat_emitidos_qtd',
-                valAlias: 'fat_emitidos_valor'
+                valAlias: 'fat_emitidos_valor',
+                mode: 'emitted_billed'
             }), currParams),
 
             // 12b. Orçamentos Lista (Em Aberto por Data de Emissão)
@@ -5376,7 +5413,8 @@ router.get('/seller/summary', async (req, res, next) => {
                         positiveCountOnly: true,
                         groupBySeller: true,
                         qtdAlias: 'pedidos_efetivados',
-                        valAlias: 'valor_efetivado'
+                        valAlias: 'valor_efetivado',
+                        mode: 'billed'
                     })}
                 ),
                 orc_v AS (
@@ -5388,7 +5426,8 @@ router.get('/seller/summary', async (req, res, next) => {
                         positiveCountOnly: false,
                         groupBySeller: true,
                         qtdAlias: 'orcamentos_qtd',
-                        valAlias: 'orcamentos_valor'
+                        valAlias: 'orcamentos_valor',
+                        mode: 'open'
                     })}
                 ),
                 emit_fat_v AS (
@@ -5400,7 +5439,8 @@ router.get('/seller/summary', async (req, res, next) => {
                         positiveCountOnly: false,
                         groupBySeller: true,
                         qtdAlias: 'fat_emitidos_qtd',
-                        valAlias: 'fat_emitidos_valor'
+                        valAlias: 'fat_emitidos_valor',
+                        mode: 'emitted_billed'
                     })}
                 )
                 SELECT 
@@ -5408,10 +5448,16 @@ router.get('/seller/summary', async (req, res, next) => {
                     COALESCE(NULLIF(TRIM(vend.nome), ''), 'Vendedor #' || COALESCE(f.vendedor_id_firebird::text, o.vendedor_id_firebird::text, ef.vendedor_id_firebird::text, '?')) AS vendedor_nome,
                     COALESCE(f.pedidos_efetivados, 0) AS pedidos_efetivados,
                     COALESCE(f.valor_efetivado, 0) AS valor_efetivado,
+                    COALESCE(f.fat_periodos_ant_qtd, 0) AS fat_periodos_ant_qtd,
+                    COALESCE(f.fat_periodos_ant_valor, 0) AS fat_periodos_ant_valor,
+                    COALESCE(f.devolucoes_qtd, 0) AS devolucoes_qtd,
+                    COALESCE(f.devolucoes_valor, 0) AS devolucoes_valor,
                     COALESCE(o.orcamentos_qtd, 0) AS orcamentos_qtd,
                     COALESCE(o.orcamentos_valor, 0) AS orcamentos_valor,
                     COALESCE(ef.fat_emitidos_qtd, 0) AS fat_emitidos_qtd,
-                    COALESCE(ef.fat_emitidos_valor, 0) AS fat_emitidos_valor
+                    COALESCE(ef.fat_emitidos_valor, 0) AS fat_emitidos_valor,
+                    COALESCE(ef.fat_emitidos_pos_per_qtd, 0) AS fat_emitidos_pos_per_qtd,
+                    COALESCE(ef.fat_emitidos_pos_per_valor, 0) AS fat_emitidos_pos_per_valor
                 FROM fat_v f
                 FULL OUTER JOIN orc_v o ON o.vendedor_id_firebird = f.vendedor_id_firebird
                 FULL OUTER JOIN emit_fat_v ef ON ef.vendedor_id_firebird = COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird)
@@ -5584,6 +5630,17 @@ router.get('/seller/summary', async (req, res, next) => {
         const orcamentos_valor = parseFloat(orcamentosRes.rows[0]?.orcamentos_valor || 0);
         const faturados_emitidos_qtd = parseInt(emitidosFaturadosRes.rows[0]?.fat_emitidos_qtd || 0, 10);
         const faturados_emitidos_valor = parseFloat(emitidosFaturadosRes.rows[0]?.fat_emitidos_valor || 0);
+        const faturados_emitidos_pos_per_qtd = parseInt(emitidosFaturadosRes.rows[0]?.fat_emitidos_pos_per_qtd || 0, 10);
+        const faturados_emitidos_pos_per_valor = Math.round(parseFloat(emitidosFaturadosRes.rows[0]?.fat_emitidos_pos_per_valor || 0) * 100) / 100;
+        const faturados_emitidos_no_per_qtd = Math.max(0, faturados_emitidos_qtd - faturados_emitidos_pos_per_qtd);
+        const faturados_emitidos_no_per_valor = Math.round((faturados_emitidos_valor - faturados_emitidos_pos_per_valor) * 100) / 100;
+
+        const fat_periodos_ant_qtd = parseInt(salesRes.rows[0]?.fat_periodos_ant_qtd || 0, 10);
+        const fat_periodos_ant_valor = Math.round(parseFloat(salesRes.rows[0]?.fat_periodos_ant_valor || 0) * 100) / 100;
+        const fat_mesmo_periodo_qtd = Math.max(0, total_pedidos - fat_periodos_ant_qtd);
+        const devolucoes_qtd = parseInt(salesRes.rows[0]?.devolucoes_qtd || 0, 10);
+        const devolucoes_valor = Math.round((parseFloat(salesRes.rows[0]?.devolucoes_valor || 0) - parseFloat(devRes.rows[0]?.total || 0)) * 100) / 100;
+
         const total_emitido_qtd = orcamentos_qtd + faturados_emitidos_qtd;
         const total_emitido_valor = Math.round((orcamentos_valor + faturados_emitidos_valor) * 100) / 100;
 
@@ -5609,10 +5666,21 @@ router.get('/seller/summary', async (req, res, next) => {
         const ranking_conversao_vendedores = orcamentosRankingRes.rows.map((r, idx) => {
             const pEfet = parseInt(r.pedidos_efetivados || 0, 10);
             const valEfet = parseFloat(r.valor_efetivado || 0);
+            const fatAntQtd = parseInt(r.fat_periodos_ant_qtd || 0, 10);
+            const fatAntVal = Math.round(parseFloat(r.fat_periodos_ant_valor || 0) * 100) / 100;
+            const fatMesmoPerQtd = Math.max(0, pEfet - fatAntQtd);
+            const devQtd = parseInt(r.devolucoes_qtd || 0, 10);
+            const devVal = Math.round(parseFloat(r.devolucoes_valor || 0) * 100) / 100;
+
             const oQtd = parseInt(r.orcamentos_qtd || 0, 10);
             const oVal = parseFloat(r.orcamentos_valor || 0);
             const efQtd = parseInt(r.fat_emitidos_qtd || 0, 10);
             const efVal = parseFloat(r.fat_emitidos_valor || 0);
+            const efPosPerQtd = parseInt(r.fat_emitidos_pos_per_qtd || 0, 10);
+            const efPosPerVal = Math.round(parseFloat(r.fat_emitidos_pos_per_valor || 0) * 100) / 100;
+            const efNoPerQtd = Math.max(0, efQtd - efPosPerQtd);
+            const efNoPerVal = Math.round((efVal - efPosPerVal) * 100) / 100;
+
             const totEmitQtd = oQtd + efQtd;
             const totEmitVal = Math.round((oVal + efVal) * 100) / 100;
             const convVal = totEmitVal > 0 ? Math.round((Math.max(0, valEfet) / totEmitVal) * 1000) / 10 : 0;
@@ -5627,8 +5695,17 @@ router.get('/seller/summary', async (req, res, next) => {
                 total_emitido_valor: totEmitVal,
                 faturados_emitidos_qtd: efQtd,
                 faturados_emitidos_valor: efVal,
+                faturados_emitidos_no_per_qtd: efNoPerQtd,
+                faturados_emitidos_no_per_valor: efNoPerVal,
+                faturados_emitidos_pos_per_qtd: efPosPerQtd,
+                faturados_emitidos_pos_per_valor: efPosPerVal,
                 pedidos_efetivados: pEfet,
                 valor_efetivado: valEfet,
+                fat_mesmo_periodo_qtd: fatMesmoPerQtd,
+                fat_periodos_ant_qtd: fatAntQtd,
+                fat_periodos_ant_valor: fatAntVal,
+                devolucoes_qtd: devQtd,
+                devolucoes_valor: devVal,
                 taxa_conversao: convVal,
                 taxa_conversao_valor: convVal,
                 taxa_conversao_qtd: convQtd
@@ -5658,6 +5735,15 @@ router.get('/seller/summary', async (req, res, next) => {
             orcamentos_valor,
             faturados_emitidos_qtd,
             faturados_emitidos_valor,
+            faturados_emitidos_no_per_qtd,
+            faturados_emitidos_no_per_valor,
+            faturados_emitidos_pos_per_qtd,
+            faturados_emitidos_pos_per_valor,
+            fat_mesmo_periodo_qtd,
+            fat_periodos_ant_qtd,
+            fat_periodos_ant_valor,
+            devolucoes_qtd,
+            devolucoes_valor,
             total_emitido_qtd,
             total_emitido_valor,
             taxa_conversao,

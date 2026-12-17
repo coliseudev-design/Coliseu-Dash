@@ -122,6 +122,17 @@ export default function SellerHubDashboard() {
   const pedidosEfetivados = data?.pedidos_efetivados ?? notasEmitidas;
   const orcamentosQtd = data?.orcamentos_qtd || 0;
   const orcamentosValor = data?.orcamentos_valor || 0;
+  const faturadosEmitidosQtd = data?.faturados_emitidos_qtd ?? Math.max(0, (data?.total_emitido_qtd ?? 0) - orcamentosQtd);
+  const faturadosEmitidosValor = data?.faturados_emitidos_valor ?? Math.max(0, (data?.total_emitido_valor ?? 0) - orcamentosValor);
+  const faturadosEmitidosNoPerQtd = data?.faturados_emitidos_no_per_qtd ?? faturadosEmitidosQtd;
+  const faturadosEmitidosNoPerValor = data?.faturados_emitidos_no_per_valor ?? faturadosEmitidosValor;
+  const faturadosEmitidosPosPerQtd = data?.faturados_emitidos_pos_per_qtd || 0;
+  const faturadosEmitidosPosPerValor = data?.faturados_emitidos_pos_per_valor || 0;
+  const fatPeriodosAntQtd = data?.fat_periodos_ant_qtd || 0;
+  const fatPeriodosAntValor = data?.fat_periodos_ant_valor || 0;
+  const fatMesmoPeriodoQtd = data?.fat_mesmo_periodo_qtd ?? Math.max(0, pedidosEfetivados - fatPeriodosAntQtd);
+  const devolucoesQtd = data?.devolucoes_qtd || 0;
+  const devolucoesValor = data?.devolucoes_valor || 0;
   const totalEmitidoQtd = data?.total_emitido_qtd ?? (pedidosEfetivados + orcamentosQtd);
   const totalEmitidoValor = data?.total_emitido_valor ?? (faturamento + orcamentosValor);
   const taxaConversaoValor = data?.taxa_conversao_valor ?? data?.taxa_conversao ?? (totalEmitidoValor > 0 ? Number(((Math.max(0, faturamento) / totalEmitidoValor) * 100).toFixed(1)) : 0);
@@ -494,6 +505,9 @@ export default function SellerHubDashboard() {
               <span className="text-xs font-bold text-amber-600 dark:text-amber-400 font-mono block mt-0.5">
                 {formatNum(orcamentosQtd)} orçamentos abertos
               </span>
+              <span className="text-[10px] font-medium text-text-secondary block mt-0.5 truncate">
+                Emitidos no período selecionado
+              </span>
             </div>
             <div className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
               <Clock size={20} />
@@ -501,7 +515,17 @@ export default function SellerHubDashboard() {
           </div>
 
           {/* Card 2: Total Geral Emitido — Em Aberto + Faturado (Data de Emissão) */}
-          <div className="bg-sky-500/5 border border-sky-500/20 rounded-xl p-4 flex items-center justify-between gap-2 min-w-0">
+          <div
+            title={
+              `Composição por Data de Emissão:\n` +
+              `• Em Aberto: ${formatNum(orcamentosQtd)} (${formatBRL(orcamentosValor)})\n` +
+              `• Faturados no período: ${formatNum(faturadosEmitidosNoPerQtd)} (${formatBRL(faturadosEmitidosNoPerValor)})` +
+              (faturadosEmitidosPosPerQtd > 0
+                ? `\n• Faturados após o período: ${formatNum(faturadosEmitidosPosPerQtd)} (${formatBRL(faturadosEmitidosPosPerValor)})`
+                : '')
+            }
+            className="bg-sky-500/5 border border-sky-500/20 rounded-xl p-4 flex items-center justify-between gap-2 min-w-0"
+          >
             <div className="min-w-0">
               <span className="text-[10px] font-black text-sky-600 dark:text-sky-400 uppercase tracking-wider block truncate">
                 Total Emitido (Emissão)
@@ -510,7 +534,12 @@ export default function SellerHubDashboard() {
                 {formatBRL(totalEmitidoValor)}
               </div>
               <span className="text-xs font-bold text-sky-600 dark:text-sky-400 font-mono block mt-0.5">
-                {formatNum(totalEmitidoQtd)} pedidos (aberto + fat.)
+                {formatNum(totalEmitidoQtd)} pedidos emitidos
+              </span>
+              <span className="text-[10px] font-semibold text-text-secondary font-mono block mt-0.5 truncate">
+                {faturadosEmitidosPosPerQtd > 0
+                  ? `${formatNum(orcamentosQtd)} abertos + ${formatNum(faturadosEmitidosNoPerQtd)} fat. + ${formatNum(faturadosEmitidosPosPerQtd)} pós`
+                  : `${formatNum(orcamentosQtd)} abertos + ${formatNum(faturadosEmitidosQtd)} fat. do per.`}
               </span>
             </div>
             <div className="w-10 h-10 rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
@@ -519,7 +548,17 @@ export default function SellerHubDashboard() {
           </div>
 
           {/* Card 3: Total Faturado (Data de Faturamento) */}
-          <div className="bg-emerald-500/5 border border-emerald-500/20 rounded-xl p-4 flex items-center justify-between gap-2 min-w-0">
+          <div
+            title={
+              `Composição por Data de Faturamento:\n` +
+              `• Emitidos no período: ${formatNum(fatMesmoPeriodoQtd)} pedidos\n` +
+              `• Emitidos em períodos anteriores: ${formatNum(fatPeriodosAntQtd)} (${formatBRL(fatPeriodosAntValor)})` +
+              (devolucoesQtd > 0 || devolucoesValor < 0
+                ? `\n• Devoluções abatidas: ${formatNum(devolucoesQtd)} (${formatBRL(devolucoesValor)})`
+                : '')
+            }
+            className="bg-emerald-500/5 border border-emerald-500/20 rounded-xl p-4 flex items-center justify-between gap-2 min-w-0"
+          >
             <div className="min-w-0">
               <span className="text-[10px] font-black text-emerald-600 dark:text-emerald-400 uppercase tracking-wider block truncate">
                 Total Faturado (Faturamento)
@@ -529,6 +568,12 @@ export default function SellerHubDashboard() {
               </div>
               <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400 font-mono block mt-0.5">
                 {formatNum(pedidosEfetivados)} pedidos faturados
+              </span>
+              <span className="text-[10px] font-semibold text-text-secondary font-mono block mt-0.5 truncate">
+                {fatPeriodosAntQtd > 0
+                  ? `${formatNum(fatMesmoPeriodoQtd)} do per. + ${formatNum(fatPeriodosAntQtd)} per. ant.`
+                  : '100% emitidos no período'}
+                {devolucoesValor < 0 ? ` · dev. ${formatBRL(devolucoesValor)}` : ''}
               </span>
             </div>
             <div className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
@@ -602,6 +647,16 @@ export default function SellerHubDashboard() {
                   const convQtd = Number(rv.taxa_conversao_qtd ?? 0);
                   const totEmitQtd = rv.total_emitido_qtd ?? (rv.orcamentos_qtd + rv.pedidos_efetivados);
                   const totEmitVal = rv.total_emitido_valor ?? (rv.orcamentos_valor + rv.valor_efetivado);
+                  const rvEfQtd = rv.faturados_emitidos_qtd ?? Math.max(0, totEmitQtd - (rv.orcamentos_qtd || 0));
+                  const rvEfNoPerQtd = rv.faturados_emitidos_no_per_qtd ?? rvEfQtd;
+                  const rvEfPosPerQtd = rv.faturados_emitidos_pos_per_qtd || 0;
+                  const rvEfNoPerVal = rv.faturados_emitidos_no_per_valor ?? (rv.faturados_emitidos_valor || 0);
+                  const rvEfPosPerVal = rv.faturados_emitidos_pos_per_valor || 0;
+                  const rvAntQtd = rv.fat_periodos_ant_qtd || 0;
+                  const rvAntVal = rv.fat_periodos_ant_valor || 0;
+                  const rvMesmoPerQtd = rv.fat_mesmo_periodo_qtd ?? Math.max(0, (rv.pedidos_efetivados || 0) - rvAntQtd);
+                  const rvDevQtd = rv.devolucoes_qtd || 0;
+                  const rvDevVal = rv.devolucoes_valor || 0;
                   return (
                     <tr
                       key={rv.vendedor_id}
@@ -618,13 +673,41 @@ export default function SellerHubDashboard() {
                         <div className="font-bold text-amber-600 dark:text-amber-400">{formatBRL(rv.orcamentos_valor)}</div>
                         <div className="text-[10px] font-semibold text-text-secondary">{formatNum(rv.orcamentos_qtd)} orç.</div>
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      <td
+                        title={
+                          `Em Aberto: ${formatNum(rv.orcamentos_qtd)} (${formatBRL(rv.orcamentos_valor)})\n` +
+                          `Faturados do período: ${formatNum(rvEfNoPerQtd)} (${formatBRL(rvEfNoPerVal)})` +
+                          (rvEfPosPerQtd > 0 ? `\nFaturados após o período: ${formatNum(rvEfPosPerQtd)} (${formatBRL(rvEfPosPerVal)})` : '')
+                        }
+                        className="py-2.5 px-3 text-right font-mono tabular-nums"
+                      >
                         <div className="font-bold text-sky-600 dark:text-sky-400">{formatBRL(totEmitVal)}</div>
-                        <div className="text-[10px] font-semibold text-text-secondary">{formatNum(totEmitQtd)} ped.</div>
+                        <div className="text-[10px] font-semibold text-text-secondary">
+                          {formatNum(totEmitQtd)} ped.
+                          <span className="text-text-secondary/75 font-medium">
+                            {rvEfPosPerQtd > 0
+                              ? ` (${formatNum(rv.orcamentos_qtd)} ab. + ${formatNum(rvEfNoPerQtd)} fat. + ${formatNum(rvEfPosPerQtd)} pós)`
+                              : ` (${formatNum(rv.orcamentos_qtd)} ab. + ${formatNum(rvEfQtd)} fat.)`}
+                          </span>
+                        </div>
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      <td
+                        title={
+                          `Emitidos no período: ${formatNum(rvMesmoPerQtd)} ped.\n` +
+                          `De períodos anteriores: ${formatNum(rvAntQtd)} ped. (${formatBRL(rvAntVal)})` +
+                          (rvDevQtd > 0 || rvDevVal < 0 ? `\nDevoluções abatidas: ${formatNum(rvDevQtd)} (${formatBRL(rvDevVal)})` : '')
+                        }
+                        className="py-2.5 px-3 text-right font-mono tabular-nums"
+                      >
                         <div className="font-bold text-emerald-600 dark:text-emerald-400">{formatBRL(rv.valor_efetivado)}</div>
-                        <div className="text-[10px] font-semibold text-text-secondary">{formatNum(rv.pedidos_efetivados)} fat.</div>
+                        <div className="text-[10px] font-semibold text-text-secondary">
+                          {formatNum(rv.pedidos_efetivados)} fat.
+                          {rvAntQtd > 0 && (
+                            <span className="text-emerald-600/80 dark:text-emerald-400/80 font-medium">
+                              {` (${formatNum(rvMesmoPerQtd)} per. + ${formatNum(rvAntQtd)} ant.)`}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 text-right">
                         <div className="inline-flex flex-col items-end">
@@ -664,11 +747,25 @@ export default function SellerHubDashboard() {
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                       <div className="text-sky-600 dark:text-sky-400">{formatBRL(totalEmitidoValor)}</div>
-                      <div className="text-[10px] font-bold text-text-secondary">{formatNum(totalEmitidoQtd)} ped.</div>
+                      <div className="text-[10px] font-bold text-text-secondary">
+                        {formatNum(totalEmitidoQtd)} ped.
+                        <span className="text-text-secondary/75 font-medium">
+                          {faturadosEmitidosPosPerQtd > 0
+                            ? ` (${formatNum(orcamentosQtd)} ab. + ${formatNum(faturadosEmitidosNoPerQtd)} fat. + ${formatNum(faturadosEmitidosPosPerQtd)} pós)`
+                            : ` (${formatNum(orcamentosQtd)} ab. + ${formatNum(faturadosEmitidosQtd)} fat.)`}
+                        </span>
+                      </div>
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                       <div className="text-emerald-600 dark:text-emerald-400">{formatBRL(faturamento)}</div>
-                      <div className="text-[10px] font-bold text-text-secondary">{formatNum(pedidosEfetivados)} fat.</div>
+                      <div className="text-[10px] font-bold text-text-secondary">
+                        {formatNum(pedidosEfetivados)} fat.
+                        {fatPeriodosAntQtd > 0 && (
+                          <span className="text-emerald-600/80 dark:text-emerald-400/80 font-medium">
+                            {` (${formatNum(fatMesmoPeriodoQtd)} per. + ${formatNum(fatPeriodosAntQtd)} ant.)`}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                       <div className="text-blue-600 dark:text-blue-400">{Number(taxaConversaoValor).toFixed(1)}%</div>
@@ -678,6 +775,9 @@ export default function SellerHubDashboard() {
                 </tfoot>
               )}
             </table>
+            <div className="px-3 py-2 bg-bg-secondary/30 border-t border-border/60 text-[10px] text-text-secondary font-medium">
+              <strong className="text-text-primary">Leitura das datas:</strong> <span className="font-semibold text-sky-600 dark:text-sky-400">Total Emitido</span> soma apenas pedidos emitidos no período (Em Aberto + Faturados da mesma emissão). <span className="font-semibold text-emerald-600 dark:text-emerald-400">Total Faturado</span> usa a data de faturamento oficial (inclui pedidos de períodos anteriores faturados agora e abate devoluções). Passe o mouse sobre qualquer célula para ver os valores detalhados.
+            </div>
           </div>
         )}
 
