@@ -118,15 +118,21 @@ export default function SellerHubDashboard() {
   const metaVendedor = Number(data?.meta_vendedor ?? 0);
   const metaAtingimentoPct = metaVendedor > 0 ? (faturamento / metaVendedor) * 100 : 0;
 
-  // Orçamentos & Taxa de Conversão (DEM-0029)
+  // Orçamentos, Emissões & Taxa de Conversão (DEM-0029 — Funil Emissão x Faturamento)
   const pedidosEfetivados = data?.pedidos_efetivados ?? notasEmitidas;
   const orcamentosQtd = data?.orcamentos_qtd || 0;
   const orcamentosValor = data?.orcamentos_valor || 0;
-  const taxaConversao = data?.taxa_conversao ?? (pedidosEfetivados + orcamentosQtd > 0 ? Number(((pedidosEfetivados / (pedidosEfetivados + orcamentosQtd)) * 100).toFixed(2)) : 0);
+  const totalEmitidoQtd = data?.total_emitido_qtd ?? (pedidosEfetivados + orcamentosQtd);
+  const totalEmitidoValor = data?.total_emitido_valor ?? (faturamento + orcamentosValor);
+  const taxaConversaoValor = data?.taxa_conversao_valor ?? data?.taxa_conversao ?? (totalEmitidoValor > 0 ? Number(((Math.max(0, faturamento) / totalEmitidoValor) * 100).toFixed(1)) : 0);
+  const taxaConversaoQtd = data?.taxa_conversao_qtd ?? (totalEmitidoQtd > 0 ? Number(((pedidosEfetivados / totalEmitidoQtd) * 100).toFixed(1)) : 0);
   const orcamentosLista = data?.orcamentos_lista || [];
   const rankingConversaoVendedores = data?.ranking_conversao_vendedores || [];
 
   const topMarcas = data?.top_marcas || [];
+  const displayedMarcas = useMemo(() => {
+    return somenteMarcasComMetas ? topMarcas.filter((m: any) => Boolean(m.tem_meta)) : topMarcas;
+  }, [topMarcas, somenteMarcasComMetas]);
   const topClientes = data?.top_clientes || [];
   const topGrupos = data?.top_grupos || [];
   const topProdutos = data?.top_produtos || [];
@@ -138,9 +144,9 @@ export default function SellerHubDashboard() {
 
   // Calculate highest brand value for relative progress bars
   const maxBrandVal = useMemo(() => {
-    if (topMarcas.length === 0) return 1;
-    return Math.max(...topMarcas.map((m: any) => m.value || 0)) || 1;
-  }, [topMarcas]);
+    if (displayedMarcas.length === 0) return 1;
+    return Math.max(...displayedMarcas.map((m: any) => m.value || 0)) || 1;
+  }, [displayedMarcas]);
 
   // Highest client, group, product values for rank item background meters
   const maxClientVal = useMemo(() => Math.max(...topClientes.map((c: any) => c.value || 0), 1), [topClientes]);
@@ -457,35 +463,36 @@ export default function SellerHubDashboard() {
         </div>
       </div>
 
-      {/* 5. SEÇÃO: ORÇAMENTOS E TAXA DE CONVERSÃO (DEM-0029) */}
+      {/* 5. SEÇÃO: ORÇAMENTOS, EMISSÕES & TAXA DE CONVERSÃO (DEM-0029) */}
       <div className="bg-bg-primary border border-border shadow-card rounded-2xl p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-divider/40 pb-3.5">
           <div>
             <h3 className="text-sm font-black text-text-primary uppercase tracking-wider flex items-center gap-2">
               <Clock size={16} className="text-amber-500" />
-              Orçamentos & Taxa de Conversão
+              Orçamentos, Emissões & Taxa de Conversão
             </h3>
             <p className="text-xs text-text-secondary font-medium mt-0.5">
-              Acompanhamento de pedidos em orçamento e efetividade comercial por vendedor
+              Orçamentos em aberto e demanda total por data de emissão versus faturamento real por data de faturamento
             </p>
           </div>
-          <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+          <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 self-start sm:self-auto">
             Vendedor Selecionado: {selectedSellerName || 'Todos'}
           </span>
         </div>
 
-        {/* 3 KPIs de Orçamento e Conversão do Vendedor Selecionado */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-          <div className="bg-amber-500/5 border border-amber-500/20 rounded-xl p-4 flex items-center justify-between">
-            <div>
-              <span className="text-[10px] font-black text-amber-600 dark:text-amber-400 uppercase tracking-wider block">
-                Pedidos em Orçamento
+        {/* 4 KPIs do Funil Comercial: Em Aberto (Emissão) | Total Emitido (Emissão) | Faturado (Faturamento) | Conversão (R$ + Qtd) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+          {/* Card 1: Orçamentos em Aberto (Data de Emissão) */}
+          <div className="bg-amber-500/5 border border-amber-500/20 rounded-xl p-4 flex items-center justify-between gap-2 min-w-0">
+            <div className="min-w-0">
+              <span className="text-[10px] font-black text-amber-600 dark:text-amber-400 uppercase tracking-wider block truncate">
+                Em Aberto (Emissão)
               </span>
-              <div className="text-xl font-black text-text-primary font-mono mt-1">
-                {formatNum(orcamentosQtd)} <span className="text-xs font-bold text-text-secondary">orçamentos</span>
+              <div className="text-lg sm:text-xl font-black text-text-primary font-mono mt-1 tabular-nums truncate">
+                {formatBRL(orcamentosValor)}
               </div>
               <span className="text-xs font-bold text-amber-600 dark:text-amber-400 font-mono block mt-0.5">
-                {formatBRL(orcamentosValor)} em aberto
+                {formatNum(orcamentosQtd)} orçamentos abertos
               </span>
             </div>
             <div className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
@@ -493,16 +500,35 @@ export default function SellerHubDashboard() {
             </div>
           </div>
 
-          <div className="bg-emerald-500/5 border border-emerald-500/20 rounded-xl p-4 flex items-center justify-between">
-            <div>
-              <span className="text-[10px] font-black text-emerald-600 dark:text-emerald-400 uppercase tracking-wider block">
-                Pedidos Efetivados
+          {/* Card 2: Total Geral Emitido — Em Aberto + Faturado (Data de Emissão) */}
+          <div className="bg-sky-500/5 border border-sky-500/20 rounded-xl p-4 flex items-center justify-between gap-2 min-w-0">
+            <div className="min-w-0">
+              <span className="text-[10px] font-black text-sky-600 dark:text-sky-400 uppercase tracking-wider block truncate">
+                Total Emitido (Emissão)
               </span>
-              <div className="text-xl font-black text-text-primary font-mono mt-1">
-                {formatNum(pedidosEfetivados)} <span className="text-xs font-bold text-text-secondary">faturados</span>
+              <div className="text-lg sm:text-xl font-black text-text-primary font-mono mt-1 tabular-nums truncate">
+                {formatBRL(totalEmitidoValor)}
+              </div>
+              <span className="text-xs font-bold text-sky-600 dark:text-sky-400 font-mono block mt-0.5">
+                {formatNum(totalEmitidoQtd)} pedidos (aberto + fat.)
+              </span>
+            </div>
+            <div className="w-10 h-10 rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+              <FileText size={20} />
+            </div>
+          </div>
+
+          {/* Card 3: Total Faturado (Data de Faturamento) */}
+          <div className="bg-emerald-500/5 border border-emerald-500/20 rounded-xl p-4 flex items-center justify-between gap-2 min-w-0">
+            <div className="min-w-0">
+              <span className="text-[10px] font-black text-emerald-600 dark:text-emerald-400 uppercase tracking-wider block truncate">
+                Total Faturado (Faturamento)
+              </span>
+              <div className="text-lg sm:text-xl font-black text-text-primary font-mono mt-1 tabular-nums truncate">
+                {formatBRL(faturamento)}
               </div>
               <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400 font-mono block mt-0.5">
-                {formatBRL(faturamento)} efetivados
+                {formatNum(pedidosEfetivados)} pedidos faturados
               </span>
             </div>
             <div className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
@@ -510,20 +536,38 @@ export default function SellerHubDashboard() {
             </div>
           </div>
 
-          <div className="bg-blue-500/5 border border-blue-500/20 rounded-xl p-4 flex items-center justify-between">
-            <div className="flex-1 min-w-0 pr-3">
-              <span className="text-[10px] font-black text-blue-600 dark:text-blue-400 uppercase tracking-wider block">
-                Taxa de Conversão
-              </span>
-              <div className="text-xl font-black text-blue-600 dark:text-blue-400 font-mono mt-1">
-                {Number(taxaConversao).toFixed(1)}%
+          {/* Card 4: Taxa de Conversão em Valor (Faturado / Total Emitido) + Qtd secundária */}
+          <div
+            title={
+              Number(taxaConversaoValor) > 100
+                ? 'Acima de 100% pois o faturamento do período inclui pedidos emitidos em períodos anteriores.'
+                : 'Fórmula: Total Faturado (Data de Faturamento) ÷ Total Emitido (Data de Emissão) em R$.'
+            }
+            className="bg-blue-500/5 border border-blue-500/20 rounded-xl p-4 flex items-center justify-between gap-2 min-w-0"
+          >
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[10px] font-black text-blue-600 dark:text-blue-400 uppercase tracking-wider truncate">
+                  Conversão (Valor R$)
+                </span>
+                {Number(taxaConversaoValor) > 100 && (
+                  <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 shrink-0">
+                    &gt;100%*
+                  </span>
+                )}
               </div>
-              <div className="w-full h-1.5 bg-blue-500/20 rounded-full mt-2 overflow-hidden">
+              <div className="text-lg sm:text-xl font-black text-blue-600 dark:text-blue-400 font-mono mt-1 tabular-nums">
+                {Number(taxaConversaoValor).toFixed(1)}%
+              </div>
+              <div className="w-full h-1.5 bg-blue-500/20 rounded-full mt-1.5 overflow-hidden">
                 <div
                   className="h-full bg-blue-600 dark:bg-blue-400 rounded-full transition-all duration-500"
-                  style={{ width: `${Math.min(100, Math.max(0, Number(taxaConversao)))}%` }}
+                  style={{ width: `${Math.min(100, Math.max(0, Number(taxaConversaoValor)))}%` }}
                 />
               </div>
+              <span className="text-[10px] font-bold text-text-secondary font-mono block mt-1 truncate">
+                Em Qtd: {Number(taxaConversaoQtd).toFixed(1)}% ({formatNum(pedidosEfetivados)}/{formatNum(totalEmitidoQtd)})
+              </span>
             </div>
             <div className="w-10 h-10 rounded-xl bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
               <Target size={20} />
@@ -531,23 +575,33 @@ export default function SellerHubDashboard() {
           </div>
         </div>
 
-        {/* Tabela Comparativa de Orçamentos e Conversão por Vendedor */}
+        {/* Nota discreta quando taxa ultrapassa 100% em janelas curtas */}
+        {Number(taxaConversaoValor) > 100 && (
+          <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium bg-amber-500/5 border border-amber-500/20 rounded-lg px-3 py-1.5">
+            * A conversão superou 100% neste período porque parte do valor faturado corresponde a pedidos emitidos em períodos anteriores e faturados agora.
+          </p>
+        )}
+
+        {/* Tabela Comparativa por Vendedor (Em Aberto Emissão | Total Emitido Emissão | Faturado Data Faturamento | Conversão R$ & Qtd) */}
         {rankingConversaoVendedores.length > 0 && (
           <div className="overflow-x-auto border border-border rounded-xl">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-bg-secondary/60 border-b border-border text-[10px] font-black text-text-secondary uppercase tracking-wider">
                   <th className="py-2.5 px-3">Vendedor</th>
-                  <th className="py-2.5 px-3 text-right">Em Orçamento (Qtd)</th>
-                  <th className="py-2.5 px-3 text-right">Valor Orçado</th>
-                  <th className="py-2.5 px-3 text-right">Pedidos Efetivados</th>
-                  <th className="py-2.5 px-3 text-right">Valor Efetivado</th>
-                  <th className="py-2.5 px-3 text-right">Taxa de Conversão</th>
+                  <th className="py-2.5 px-3 text-right">Em Aberto (Emissão)</th>
+                  <th className="py-2.5 px-3 text-right">Total Emitido (Emissão)</th>
+                  <th className="py-2.5 px-3 text-right">Total Faturado (Faturamento)</th>
+                  <th className="py-2.5 px-3 text-right">Conversão (R$ / Qtd)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/60 text-xs">
-                {rankingConversaoVendedores.slice(0, 15).map((rv: any) => {
+                {rankingConversaoVendedores.map((rv: any) => {
                   const isCurrent = String(rv.vendedor_id) === String(selectedVendedor);
+                  const convVal = Number(rv.taxa_conversao_valor ?? rv.taxa_conversao ?? 0);
+                  const convQtd = Number(rv.taxa_conversao_qtd ?? 0);
+                  const totEmitQtd = rv.total_emitido_qtd ?? (rv.orcamentos_qtd + rv.pedidos_efetivados);
+                  const totEmitVal = rv.total_emitido_valor ?? (rv.orcamentos_valor + rv.valor_efetivado);
                   return (
                     <tr
                       key={rv.vendedor_id}
@@ -557,37 +611,72 @@ export default function SellerHubDashboard() {
                         isCurrent && "bg-brand-500/5 font-bold"
                       )}
                     >
-                      <td className="py-2 px-3 font-bold text-text-primary uppercase truncate max-w-[220px]">
+                      <td className="py-2.5 px-3 font-bold text-text-primary uppercase truncate max-w-[220px]">
                         {rv.vendedor_nome}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono font-bold text-amber-600 dark:text-amber-400">
-                        {formatNum(rv.orcamentos_qtd)}
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                        <div className="font-bold text-amber-600 dark:text-amber-400">{formatBRL(rv.orcamentos_valor)}</div>
+                        <div className="text-[10px] font-semibold text-text-secondary">{formatNum(rv.orcamentos_qtd)} orç.</div>
                       </td>
-                      <td className="py-2 px-3 text-right font-mono text-text-secondary">
-                        {formatBRL(rv.orcamentos_valor)}
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                        <div className="font-bold text-sky-600 dark:text-sky-400">{formatBRL(totEmitVal)}</div>
+                        <div className="text-[10px] font-semibold text-text-secondary">{formatNum(totEmitQtd)} ped.</div>
                       </td>
-                      <td className="py-2 px-3 text-right font-mono font-bold text-emerald-600 dark:text-emerald-400">
-                        {formatNum(rv.pedidos_efetivados)}
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                        <div className="font-bold text-emerald-600 dark:text-emerald-400">{formatBRL(rv.valor_efetivado)}</div>
+                        <div className="text-[10px] font-semibold text-text-secondary">{formatNum(rv.pedidos_efetivados)} fat.</div>
                       </td>
-                      <td className="py-2 px-3 text-right font-mono text-text-primary font-semibold">
-                        {formatBRL(rv.valor_efetivado)}
-                      </td>
-                      <td className="py-2 px-3 text-right">
-                        <span className={clsx(
-                          "inline-flex items-center px-2 py-0.5 rounded-md font-mono font-black text-[11px]",
-                          rv.taxa_conversao >= 70
-                            ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                            : rv.taxa_conversao >= 40
-                            ? "bg-blue-500/10 text-blue-600 dark:text-blue-400"
-                            : "bg-amber-500/10 text-amber-600 dark:text-amber-400"
-                        )}>
-                          {Number(rv.taxa_conversao || 0).toFixed(1)}%
-                        </span>
+                      <td className="py-2.5 px-3 text-right">
+                        <div className="inline-flex flex-col items-end">
+                          <span
+                            title={
+                              convVal > 100
+                                ? 'Inclui pedidos emitidos em períodos anteriores faturados agora'
+                                : 'Total Faturado (Data Faturamento) ÷ Total Emitido (Data Emissão)'
+                            }
+                            className={clsx(
+                              "inline-flex items-center px-2 py-0.5 rounded-md font-mono font-black text-[11px] tabular-nums",
+                              convVal >= 60
+                                ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                                : convVal >= 35
+                                ? "bg-blue-500/10 text-blue-600 dark:text-blue-400"
+                                : "bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                            )}
+                          >
+                            {convVal.toFixed(1)}%
+                          </span>
+                          <span className="text-[10px] font-mono text-text-secondary mt-0.5 tabular-nums">
+                            Qtd: {convQtd.toFixed(1)}%
+                          </span>
+                        </div>
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
+              {(!selectedVendedor || selectedVendedor === 'todas' || selectedVendedor === 'all') && (
+                <tfoot>
+                  <tr className="bg-bg-secondary/70 border-t-2 border-border text-xs font-black">
+                    <td className="py-2.5 px-3 uppercase text-text-primary">Total Geral da Equipe</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      <div className="text-amber-600 dark:text-amber-400">{formatBRL(orcamentosValor)}</div>
+                      <div className="text-[10px] font-bold text-text-secondary">{formatNum(orcamentosQtd)} orç.</div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      <div className="text-sky-600 dark:text-sky-400">{formatBRL(totalEmitidoValor)}</div>
+                      <div className="text-[10px] font-bold text-text-secondary">{formatNum(totalEmitidoQtd)} ped.</div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      <div className="text-emerald-600 dark:text-emerald-400">{formatBRL(faturamento)}</div>
+                      <div className="text-[10px] font-bold text-text-secondary">{formatNum(pedidosEfetivados)} fat.</div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      <div className="text-blue-600 dark:text-blue-400">{Number(taxaConversaoValor).toFixed(1)}%</div>
+                      <div className="text-[10px] font-bold text-text-secondary">Qtd: {Number(taxaConversaoQtd).toFixed(1)}%</div>
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
             </table>
           </div>
         )}
@@ -662,7 +751,7 @@ export default function SellerHubDashboard() {
 
         {/* Grid de Marcas (4 colunas no desktop) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {topMarcas.slice(0, 12).map((m: any, idx: number) => {
+          {displayedMarcas.slice(0, 12).map((m: any, idx: number) => {
             const share = m.share !== undefined ? m.share : (maxBrandVal > 0 ? (m.value / maxBrandVal) * 100 : 0);
             const isLider = idx === 0;
             const barWidthPct = maxBrandVal > 0 ? Math.min(100, Math.max(4, (m.value / maxBrandVal) * 100)) : 0;
@@ -690,6 +779,11 @@ export default function SellerHubDashboard() {
                   <span className="text-[11px] text-text-secondary font-medium block">
                     Realizado: <strong className="text-text-primary font-mono">{formatBRL(m.value)}</strong>
                   </span>
+                  {m.tem_meta && m.meta_valor > 0 && (
+                    <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold block mt-0.5 font-mono">
+                      Meta: {formatBRL(m.meta_valor)} ({((m.value / m.meta_valor) * 100).toFixed(1)}%)
+                    </span>
+                  )}
                   {/* Barra de progresso azul */}
                   <div className="w-full h-1.5 bg-bg-tertiary rounded-full mt-2 overflow-hidden">
                     <div 
@@ -701,9 +795,11 @@ export default function SellerHubDashboard() {
               </div>
             );
           })}
-          {topMarcas.length === 0 && (
+          {displayedMarcas.length === 0 && (
             <div className="col-span-full py-8 text-center text-text-secondary text-xs font-semibold">
-              Nenhuma marca registrada para este vendedor no período.
+              {somenteMarcasComMetas
+                ? 'Nenhuma marca com meta cadastrada para os filtros selecionados neste período.'
+                : 'Nenhuma marca registrada para este vendedor no período.'}
             </div>
           )}
         </div>

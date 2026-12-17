@@ -4911,23 +4911,36 @@ router.get('/seller/summary', async (req, res, next) => {
             devJoins += ' LEFT JOIN dash_produtos p ON p.id_firebird = d.produto_id_firebird AND p.tenant_id = d.tenant_id';
         }
 
+        const isPositiveSaleCond = "(COALESCE(v.processo, 1) != 2 AND COALESCE(v.valor_total, 0) >= 0)";
+        const billingDateExpr = "COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda)";
+        const emissionDateExpr = "COALESCE(v.data_emissao, v.data_venda, v.data_hora_proc, v.data_vencimento)";
+        const openBudgetClause = `
+            AND UPPER(TRIM(v.status)) IN ('ABERTO', 'ORÇAMENTO', 'ORCAMENTO', 'PENDENTE')
+            AND COALESCE(v.processo, 1) NOT IN (2, 9)
+            AND COALESCE(v.valor_total, 0) > 0
+            ${cfopUtil.getNonCommercialNaturezaFilterClause('v')}
+            AND (v.cfop IS NULL OR v.cfop NOT IN (${cfopUtil.NON_COMMERCIAL_GERENCIAL_CFOPS.join(', ')}))
+        `;
+
         const sellerValueExpr = needsItemJoin
             ? '(CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))'
-            : '(v.valor_total - COALESCE(v.valor_desconto, 0))';
+            : cfopUtil.getFaturamentoExpr('v');
 
         // Query de faturamento principal com rateio proporcional de desconto do cabeçalho quando filtrado por marca
         const buildMainSalesSql = () => needsItemJoin ? `
             WITH vf AS MATERIALIZED (
-                SELECT v.id_firebird, v.tenant_id, v.cliente_id_firebird, v.valor_total, (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq
+                SELECT v.id_firebird, v.tenant_id, v.cliente_id_firebird, v.valor_total, v.processo, (${cfopUtil.getFaturamentoExpr('v')}) AS valor_liq
                 FROM dash_vendas v
                 ${needsCidadeJoin ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : ''}
-                WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                WHERE v.tenant_id = $1 AND ${billingDateExpr} >= $2 AND ${billingDateExpr} <= $3
                   ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
             ),
             ip AS (
                 SELECT
                     vf.id_firebird,
                     vf.cliente_id_firebird,
+                    vf.valor_total,
+                    vf.processo,
                     vi.marca,
                     p.marca AS p_marca,
                     CASE
@@ -4946,18 +4959,18 @@ router.get('/seller/summary', async (req, res, next) => {
             )
             SELECT
                 COALESCE(SUM(ip.valor_rateado), 0) AS total_bruto,
-                COUNT(DISTINCT ip.id_firebird) AS total_pedidos,
-                COUNT(DISTINCT ip.cliente_id_firebird) AS clientes_ativos
+                COUNT(DISTINCT CASE WHEN COALESCE(ip.processo, 1) != 2 AND COALESCE(ip.valor_total, 0) >= 0 THEN ip.id_firebird END) AS total_pedidos,
+                COUNT(DISTINCT CASE WHEN COALESCE(ip.processo, 1) != 2 AND COALESCE(ip.valor_total, 0) >= 0 THEN ip.cliente_id_firebird END) AS clientes_ativos
             FROM ip
             WHERE 1=1 ${mf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.marca\b/g, 'ip.p_marca')}
         ` : `
             SELECT 
-                COALESCE(SUM(v.valor_total - COALESCE(v.valor_desconto, 0)), 0) AS total_bruto,
-                COUNT(DISTINCT v.id_firebird) AS total_pedidos,
-                COUNT(DISTINCT v.cliente_id_firebird) AS clientes_ativos
+                COALESCE(SUM(${cfopUtil.getFaturamentoExpr('v')}), 0) AS total_bruto,
+                COUNT(DISTINCT CASE WHEN ${isPositiveSaleCond} THEN v.id_firebird END) AS total_pedidos,
+                COUNT(DISTINCT CASE WHEN ${isPositiveSaleCond} THEN v.cliente_id_firebird END) AS clientes_ativos
             FROM dash_vendas v
             ${needsCidadeJoin ? 'LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id' : ''}
-            WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+            WHERE v.tenant_id = $1 AND ${billingDateExpr} >= $2 AND ${billingDateExpr} <= $3
               ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
         `;
 
@@ -4977,8 +4990,35 @@ router.get('/seller/summary', async (req, res, next) => {
         const params12mDev = [tenantId, toSafeSqlString(start12m), toSafeSqlString(end), ...df12mDev.params, ...vf12mDev.params];
 
         const dfOrcRank = buildDeptoFilter(deptoId, 4, 'v');
-        const vfOrcRank = buildVendedorFilter(null, 4 + dfOrcRank.params.length, 'v', allowedSellers);
-        const orcRankParams = [tenantId, toSafeSqlString(start), toSafeSqlString(end), ...dfOrcRank.params, ...vfOrcRank.params];
+        let orcRankIdx = 4 + dfOrcRank.params.length;
+        const vfOrcRank = buildVendedorFilter(null, orcRankIdx, 'v', allowedSellers);
+        orcRankIdx += vfOrcRank.params.length;
+        const cfOrcRank = buildCidadeFilter(cidade, orcRankIdx, 'c');
+        orcRankIdx += cfOrcRank.params.length;
+        const mfOrcRank = buildMarcaFilter(marca, orcRankIdx, 'vi', 'p');
+        const orcRankParams = [
+            tenantId,
+            toSafeSqlString(start),
+            toSafeSqlString(end),
+            ...dfOrcRank.params,
+            ...vfOrcRank.params,
+            ...cfOrcRank.params,
+            ...(hasItemFilter ? mfOrcRank.params : [])
+        ];
+        const orcRankFilters = `${dfOrcRank.clause} ${vfOrcRank.clause} ${cfOrcRank.clause} ${hasItemFilter ? mfOrcRank.clause : ''}`;
+
+        const periodMonths = [];
+        {
+            const cur = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1));
+            const endMonth = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), 1));
+            while (cur <= endMonth && periodMonths.length < 24) {
+                periodMonths.push(`${cur.getUTCFullYear()}-${String(cur.getUTCMonth() + 1).padStart(2, '0')}`);
+                cur.setUTCMonth(cur.getUTCMonth() + 1);
+            }
+        }
+        const vfBrandMeta = buildVendedorFilter(resolvedSellerParam !== null ? String(resolvedSellerParam) : null, 3, 'm_ref', allowedSellers);
+        const brandMetaParams = [tenantId, periodMonths, ...vfBrandMeta.params];
+        const brandMetaSellerClause = vfBrandMeta.clause.replace(/m_ref\.vendedor_id_firebird/g, 'm.referencia_id');
 
         const currParams = getQueryParams(start, end, true);
         const currNoItemParams = getQueryParams(start, end, false);
@@ -5004,8 +5044,10 @@ router.get('/seller/summary', async (req, res, next) => {
             evol12mDev,
             sellerNameRes,
             orcamentosRes,
+            emitidosFaturadosRes,
             orcamentosListaRes,
-            orcamentosRankingRes
+            orcamentosRankingRes,
+            brandMetasRes
         ] = await Promise.all([
             // 1. Faturamento Mês Atual (com rateio proporcional quando filtrado por marca) + Pedidos + Clientes Ativos
             db.query(buildMainSalesSql(), currParams),
@@ -5215,7 +5257,7 @@ router.get('/seller/summary', async (req, res, next) => {
                 ? db.query(`SELECT TRIM(nome) AS nome FROM dash_vendedores WHERE tenant_id = $1 AND id_firebird = $2`, [tenantId, resolvedSellerParam])
                 : Promise.resolve({ rows: [] }),
 
-            // 12a. Orçamentos Resumo
+            // 12a. Orçamentos em Aberto (Data de Emissão)
             db.query(`
                 SELECT 
                     COUNT(DISTINCT v.id_firebird) AS orcamentos_qtd,
@@ -5223,79 +5265,128 @@ router.get('/seller/summary', async (req, res, next) => {
                 FROM dash_vendas v
                 ${salesJoins}
                 WHERE v.tenant_id = $1
-                  AND COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) >= $2
-                  AND COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) <= $3
-                  AND UPPER(TRIM(v.status)) IN ('ABERTO', 'ORÇAMENTO', 'ORCAMENTO', 'PENDENTE')
-                  AND COALESCE(v.processo, 1) NOT IN (2, 9)
-                  AND COALESCE(v.valor_total, 0) > 0
+                  AND ${emissionDateExpr} >= $2
+                  AND ${emissionDateExpr} <= $3
+                  ${openBudgetClause}
                   ${df.clause} ${vf.clause} ${cf.clause} ${mf.clause}
             `, currParams),
 
-            // 12b. Orçamentos Lista
+            // 12a-2. Pedidos Faturados Emitidos no Período (Data de Emissão) — compõe Total Emitido (Em Aberto + Faturado por Emissão)
+            db.query(`
+                SELECT
+                    COUNT(DISTINCT v.id_firebird) AS fat_emitidos_qtd,
+                    COALESCE(SUM(${sellerValueExpr}), 0) AS fat_emitidos_valor
+                FROM dash_vendas v
+                ${salesJoins}
+                WHERE v.tenant_id = $1
+                  AND ${emissionDateExpr} >= $2
+                  AND ${emissionDateExpr} <= $3
+                  ${salesFilter}
+                  AND ${isPositiveSaleCond}
+                  ${df.clause} ${vf.clause} ${cf.clause} ${mf.clause}
+            `, currParams),
+
+            // 12b. Orçamentos Lista (Em Aberto por Data de Emissão)
             db.query(`
                 SELECT 
                     v.id_firebird AS id,
                     v.numero_pedido,
                     COALESCE(NULLIF(TRIM(c.nome), ''), 'Consumidor') AS cliente,
-                    TO_CHAR(COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento), 'DD/MM/YYYY') AS data,
+                    TO_CHAR(${emissionDateExpr}, 'DD/MM/YYYY') AS data,
                     (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor,
                     TRIM(v.status) AS status
                 FROM dash_vendas v
                 LEFT JOIN dash_clientes c ON c.id_firebird = v.cliente_id_firebird AND c.tenant_id = v.tenant_id
                 WHERE v.tenant_id = $1
-                  AND COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) >= $2
-                  AND COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) <= $3
-                  AND UPPER(TRIM(v.status)) IN ('ABERTO', 'ORÇAMENTO', 'ORCAMENTO', 'PENDENTE')
-                  AND COALESCE(v.processo, 1) NOT IN (2, 9)
-                  AND COALESCE(v.valor_total, 0) > 0
+                  AND ${emissionDateExpr} >= $2
+                  AND ${emissionDateExpr} <= $3
+                  ${openBudgetClause}
                   ${df.clause} ${vf.clause} ${cf.clause}
-                ORDER BY COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) DESC, v.id_firebird DESC
+                ORDER BY ${emissionDateExpr} DESC, v.id_firebird DESC
                 LIMIT 50
             `, currNoItemParams),
 
-            // 12c. Orçamentos Ranking (respeitando filial e RLS)
+            // 12c. Ranking Comercial por Vendedor (Em Aberto Emissão | Total Emitido Emissão | Faturado Data Faturamento | Conversão R$ & Qtd)
             db.query(`
                 WITH fat_v AS (
                     SELECT 
                         v.vendedor_id_firebird,
-                        COUNT(DISTINCT v.id_firebird) AS pedidos_efetivados,
-                        COALESCE(SUM(v.valor_total - COALESCE(v.valor_desconto, 0)), 0) AS valor_efetivado
+                        COUNT(DISTINCT CASE WHEN ${isPositiveSaleCond} THEN v.id_firebird END) AS pedidos_efetivados,
+                        COALESCE(SUM(${sellerValueExpr}), 0) AS valor_efetivado
                     FROM dash_vendas v
+                    ${salesJoins}
                     WHERE v.tenant_id = $1
-                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
-                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                      ${salesFilter} ${dfOrcRank.clause} ${vfOrcRank.clause}
+                      AND ${billingDateExpr} >= $2
+                      AND ${billingDateExpr} <= $3
+                      ${salesFilter} ${orcRankFilters}
                     GROUP BY v.vendedor_id_firebird
                 ),
                 orc_v AS (
                     SELECT 
                         v.vendedor_id_firebird,
                         COUNT(DISTINCT v.id_firebird) AS orcamentos_qtd,
-                        COALESCE(SUM(v.valor_total - COALESCE(v.valor_desconto, 0)), 0) AS orcamentos_valor
+                        COALESCE(SUM(${sellerValueExpr}), 0) AS orcamentos_valor
                     FROM dash_vendas v
+                    ${salesJoins}
                     WHERE v.tenant_id = $1
-                      AND COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) >= $2
-                      AND COALESCE(v.data_venda, v.data_hora_proc, v.data_vencimento) <= $3
-                      AND UPPER(TRIM(v.status)) IN ('ABERTO', 'ORÇAMENTO', 'ORCAMENTO', 'PENDENTE')
-                      AND COALESCE(v.processo, 1) NOT IN (2, 9)
-                      AND COALESCE(v.valor_total, 0) > 0
-                      ${dfOrcRank.clause} ${vfOrcRank.clause}
+                      AND ${emissionDateExpr} >= $2
+                      AND ${emissionDateExpr} <= $3
+                      ${openBudgetClause}
+                      ${orcRankFilters}
+                    GROUP BY v.vendedor_id_firebird
+                ),
+                emit_fat_v AS (
+                    SELECT
+                        v.vendedor_id_firebird,
+                        COUNT(DISTINCT v.id_firebird) AS fat_emitidos_qtd,
+                        COALESCE(SUM(${sellerValueExpr}), 0) AS fat_emitidos_valor
+                    FROM dash_vendas v
+                    ${salesJoins}
+                    WHERE v.tenant_id = $1
+                      AND ${emissionDateExpr} >= $2
+                      AND ${emissionDateExpr} <= $3
+                      ${salesFilter}
+                      AND ${isPositiveSaleCond}
+                      ${orcRankFilters}
                     GROUP BY v.vendedor_id_firebird
                 )
                 SELECT 
-                    COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird) AS vendedor_id,
-                    COALESCE(NULLIF(TRIM(vend.nome), ''), 'Vendedor #' || COALESCE(f.vendedor_id_firebird::text, o.vendedor_id_firebird::text, '?')) AS vendedor_nome,
+                    COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird, ef.vendedor_id_firebird) AS vendedor_id,
+                    COALESCE(NULLIF(TRIM(vend.nome), ''), 'Vendedor #' || COALESCE(f.vendedor_id_firebird::text, o.vendedor_id_firebird::text, ef.vendedor_id_firebird::text, '?')) AS vendedor_nome,
                     COALESCE(f.pedidos_efetivados, 0) AS pedidos_efetivados,
                     COALESCE(f.valor_efetivado, 0) AS valor_efetivado,
                     COALESCE(o.orcamentos_qtd, 0) AS orcamentos_qtd,
-                    COALESCE(o.orcamentos_valor, 0) AS orcamentos_valor
+                    COALESCE(o.orcamentos_valor, 0) AS orcamentos_valor,
+                    COALESCE(ef.fat_emitidos_qtd, 0) AS fat_emitidos_qtd,
+                    COALESCE(ef.fat_emitidos_valor, 0) AS fat_emitidos_valor
                 FROM fat_v f
                 FULL OUTER JOIN orc_v o ON o.vendedor_id_firebird = f.vendedor_id_firebird
-                LEFT JOIN dash_vendedores vend ON vend.id_firebird = COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird) AND vend.tenant_id = $1
-                WHERE COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird) IS NOT NULL
+                FULL OUTER JOIN emit_fat_v ef ON ef.vendedor_id_firebird = COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird)
+                LEFT JOIN dash_vendedores vend ON vend.id_firebird = COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird, ef.vendedor_id_firebird) AND vend.tenant_id = $1
+                WHERE COALESCE(f.vendedor_id_firebird, o.vendedor_id_firebird, ef.vendedor_id_firebird) IS NOT NULL
                   ${getActiveSellerClause('vend')}
-                ORDER BY valor_efetivado DESC, orcamentos_valor DESC
-            `, orcRankParams)
+                ORDER BY valor_efetivado DESC, (COALESCE(o.orcamentos_valor, 0) + COALESCE(ef.fat_emitidos_valor, 0)) DESC
+            `, orcRankParams),
+
+            // 13. Metas por marca no período (para suportar filtro "Somente marcas com metas")
+            periodMonths.length > 0
+                ? db.query(`
+                    SELECT
+                        UPPER(TRIM(COALESCE(dm.nome, ''))) AS marca_nome,
+                        COALESCE(SUM(mvm.valor_meta), 0)::numeric(15,2) AS meta_valor
+                    FROM dash_metas_vendedor_marca mvm
+                    JOIN dash_metas_dashboard m
+                      ON m.tenant_id = mvm.tenant_id AND m.id = mvm.meta_vendedor_id
+                    LEFT JOIN dash_marcas dm
+                      ON dm.tenant_id = mvm.tenant_id AND dm.id_firebird = mvm.marca_id
+                    WHERE mvm.tenant_id = $1
+                      AND m.tipo IN ('vendedor_fat', 'vendedor')
+                      AND (LPAD(mvm.ano::text, 4, '0') || '-' || LPAD(mvm.mes::text, 2, '0')) = ANY($2::text[])
+                      AND mvm.valor_meta > 0
+                      ${brandMetaSellerClause}
+                    GROUP BY 1
+                `, brandMetaParams).catch(() => ({ rows: [] }))
+                : Promise.resolve({ rows: [] })
         ]);
 
         const faturamento = parseFloat(salesRes.rows[0].total_bruto || 0) - parseFloat(devRes.rows[0].total || 0);
@@ -5322,14 +5413,23 @@ router.get('/seller/summary', async (req, res, next) => {
         const topGroupsRows = topItemsRow.top_grupos_rows || [];
         const topProductsRows = topItemsRow.top_produtos_rows || [];
 
+        const brandMetaMap = new Map();
+        for (const bm of (brandMetasRes?.rows || [])) {
+            const key = String(bm.marca_nome || '').trim().toUpperCase();
+            if (key) brandMetaMap.set(key, parseFloat(bm.meta_valor || 0));
+        }
+
         const totalBrandsSum = topBrandsRows.reduce((acc, r) => acc + Math.max(0, parseFloat(r.total || 0)), 0);
         const top_marcas = topBrandsRows.map((r, i) => {
             const val = parseFloat(r.total || 0);
+            const metaVal = brandMetaMap.get(String(r.nome || '').trim().toUpperCase()) || 0;
             return {
                 rank: i + 1,
                 name: r.nome,
                 value: val,
-                share: totalBrandsSum > 0 ? Math.round((val / totalBrandsSum) * 1000) / 10 : 0
+                share: totalBrandsSum > 0 ? Math.round((val / totalBrandsSum) * 1000) / 10 : 0,
+                meta_valor: metaVal,
+                tem_meta: metaVal > 0
             };
         });
 
@@ -5429,10 +5529,20 @@ router.get('/seller/summary', async (req, res, next) => {
 
         const orcamentos_qtd = parseInt(orcamentosRes.rows[0]?.orcamentos_qtd || 0, 10);
         const orcamentos_valor = parseFloat(orcamentosRes.rows[0]?.orcamentos_valor || 0);
-        const total_oportunidades = total_pedidos + orcamentos_qtd;
-        const taxa_conversao = total_oportunidades > 0
-            ? Math.round((total_pedidos / total_oportunidades) * 1000) / 10
+        const faturados_emitidos_qtd = parseInt(emitidosFaturadosRes.rows[0]?.fat_emitidos_qtd || 0, 10);
+        const faturados_emitidos_valor = parseFloat(emitidosFaturadosRes.rows[0]?.fat_emitidos_valor || 0);
+        const total_emitido_qtd = orcamentos_qtd + faturados_emitidos_qtd;
+        const total_emitido_valor = Math.round((orcamentos_valor + faturados_emitidos_valor) * 100) / 100;
+
+        // Fórmula oficial escolhida: Taxa de Conversão em Valor (Total Faturado [Data Faturamento] / Total Emitido [Data Emissão])
+        // + indicador secundário em Quantidade (Pedidos Faturados / Total Emitido em Qtd)
+        const taxa_conversao_valor = total_emitido_valor > 0
+            ? Math.round((Math.max(0, faturamento) / total_emitido_valor) * 1000) / 10
             : 0;
+        const taxa_conversao_qtd = total_emitido_qtd > 0
+            ? Math.round((total_pedidos / total_emitido_qtd) * 1000) / 10
+            : 0;
+        const taxa_conversao = taxa_conversao_valor;
 
         const orcamentos_lista = orcamentosListaRes.rows.map(r => ({
             cod: String(r.id),
@@ -5445,17 +5555,30 @@ router.get('/seller/summary', async (req, res, next) => {
 
         const ranking_conversao_vendedores = orcamentosRankingRes.rows.map((r, idx) => {
             const pEfet = parseInt(r.pedidos_efetivados || 0, 10);
+            const valEfet = parseFloat(r.valor_efetivado || 0);
             const oQtd = parseInt(r.orcamentos_qtd || 0, 10);
-            const totOp = pEfet + oQtd;
+            const oVal = parseFloat(r.orcamentos_valor || 0);
+            const efQtd = parseInt(r.fat_emitidos_qtd || 0, 10);
+            const efVal = parseFloat(r.fat_emitidos_valor || 0);
+            const totEmitQtd = oQtd + efQtd;
+            const totEmitVal = Math.round((oVal + efVal) * 100) / 100;
+            const convVal = totEmitVal > 0 ? Math.round((Math.max(0, valEfet) / totEmitVal) * 1000) / 10 : 0;
+            const convQtd = totEmitQtd > 0 ? Math.round((pEfet / totEmitQtd) * 1000) / 10 : 0;
             return {
                 rank: idx + 1,
                 vendedor_id: r.vendedor_id,
                 vendedor_nome: r.vendedor_nome,
-                pedidos_efetivados: pEfet,
-                valor_efetivado: parseFloat(r.valor_efetivado || 0),
                 orcamentos_qtd: oQtd,
-                orcamentos_valor: parseFloat(r.orcamentos_valor || 0),
-                taxa_conversao: totOp > 0 ? Math.round((pEfet / totOp) * 1000) / 10 : 0
+                orcamentos_valor: oVal,
+                total_emitido_qtd: totEmitQtd,
+                total_emitido_valor: totEmitVal,
+                faturados_emitidos_qtd: efQtd,
+                faturados_emitidos_valor: efVal,
+                pedidos_efetivados: pEfet,
+                valor_efetivado: valEfet,
+                taxa_conversao: convVal,
+                taxa_conversao_valor: convVal,
+                taxa_conversao_qtd: convQtd
             };
         });
 
@@ -5480,7 +5603,13 @@ router.get('/seller/summary', async (req, res, next) => {
             pedidos_efetivados: total_pedidos,
             orcamentos_qtd,
             orcamentos_valor,
+            faturados_emitidos_qtd,
+            faturados_emitidos_valor,
+            total_emitido_qtd,
+            total_emitido_valor,
             taxa_conversao,
+            taxa_conversao_valor,
+            taxa_conversao_qtd,
             orcamentos_lista,
             ranking_conversao_vendedores,
             clientes_novos,

@@ -150,6 +150,7 @@ async function checkConnection() {
             ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS natureza_id INTEGER DEFAULT NULL;
             ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS natureza_operacao VARCHAR(255) DEFAULT NULL;
             ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS data_fat TIMESTAMPTZ DEFAULT NULL;
+            ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS data_emissao TIMESTAMPTZ DEFAULT NULL;
             ALTER TABLE dash_vendas_itens ADD COLUMN IF NOT EXISTS depto_id INTEGER;
             ALTER TABLE dash_vendas_itens ADD COLUMN IF NOT EXISTS cfop VARCHAR(20) DEFAULT NULL;
             ALTER TABLE dash_vendas_itens ADD COLUMN IF NOT EXISTS numero_nota VARCHAR(50) DEFAULT NULL;

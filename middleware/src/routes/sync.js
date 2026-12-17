@@ -120,7 +120,7 @@ const TABELAS_MAP = {
     'dash_produtos': ['id_firebird', 'codigo', 'nome', 'descricao', 'categoria', 'marca', 'preco', 'custo', 'estoque', 'estoque_minimo', 'ativo', 'referencia', 'codigo_fabrica', 'marca_id', 'grupo_id'],
     'dash_vendedores': ['id_firebird', 'nome', 'email', 'ativo'],
     'dash_fornecedores': ['id_firebird', 'nome', 'documento', 'cidade', 'estado'],
-    'dash_vendas': ['id_firebird', 'numero_pedido', 'data_venda', 'data_vencimento', 'cliente_id_firebird', 'vendedor_id_firebird', 'valor_total', 'valor_custo', 'valor_desconto', 'status', 'marca', 'categoria', 'especie', 'depto_id', 'cfop', 'numero_nota', 'chave_nfe', 'data_hora_proc', 'data_fat', 'es', 'processo', 'natureza_id', 'natureza_operacao'],
+    'dash_vendas': ['id_firebird', 'numero_pedido', 'data_venda', 'data_vencimento', 'cliente_id_firebird', 'vendedor_id_firebird', 'valor_total', 'valor_custo', 'valor_desconto', 'status', 'marca', 'categoria', 'especie', 'depto_id', 'cfop', 'numero_nota', 'chave_nfe', 'data_hora_proc', 'data_fat', 'data_emissao', 'es', 'processo', 'natureza_id', 'natureza_operacao'],
     'dash_vendas_itens': ['id_firebird', 'venda_id_firebird', 'produto_id_firebird', 'quantidade', 'preco_unitario', 'custo_unitario', 'valor_total', 'desconto_item', 'vendedor', 'produto', 'marca', 'categoria', 'depto_id', 'cfop', 'numero_nota', 'chave_nfe'],
     'dash_comissoes': ['id_firebird', 'vendedor_id_firebird', 'venda_id_firebird', 'periodo', 'valor_vendas', 'percentual', 'valor_comissao', 'data_referencia'],
     'dash_financeiro': ['id_firebird', 'tipo', 'tipo_documento', 'descricao', 'cliente_id_firebird', 'fornecedor_id_firebird', 'caixa_id_firebird', 'data_emissao', 'data_vencimento', 'data_pagamento', 'valor', 'valor_pago', 'status_pagamento', 'depto_id', 'centro_custo'],
@@ -361,6 +361,13 @@ router.post('/:tabela', async (req, res) => {
                     continue;
                 }
 
+                // Preserva a data original de emissao (PEDIDOS.DATA_HORA enviada pelo Worker em data_venda)
+                // antes de normalizar data_venda para a data de faturamento nos pedidos faturados.
+                const rawEmissionDate = (row['data_emissao'] && row['data_emissao'] !== '')
+                    ? row['data_emissao']
+                    : (row['data_venda'] && row['data_venda'] !== '' ? row['data_venda'] : effectiveDate);
+                row['data_emissao'] = rawEmissionDate;
+
                 row['data_venda'] = effectiveDate;
                 row['data_vencimento'] = effectiveDate;
                 if (isOrcamento) {
@@ -542,6 +549,7 @@ router.post('/:tabela', async (req, res) => {
                     .map(c => {
                         if (c === 'data_vencimento') return `data_vencimento = EXCLUDED.data_vencimento`;
                         if (c === 'data_venda') return `data_venda = EXCLUDED.data_venda`;
+                        if (c === 'data_emissao') return `data_emissao = COALESCE(EXCLUDED.data_emissao, dash_vendas.data_emissao)`;
                         return `${c} = EXCLUDED.${c}`;
                     })
                     .join(', ');
