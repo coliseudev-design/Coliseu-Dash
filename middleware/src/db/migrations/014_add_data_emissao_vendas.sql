@@ -1,6 +1,9 @@
 -- Migration 014: Preserva data original de emissao (PEDIDOS.DATA_HORA) em dash_vendas
 -- Permite separar Total Emitido (Data de Emissao) de Total Faturado (Data de Faturamento)
 
+BEGIN;
+SET LOCAL statement_timeout = 0;
+
 ALTER TABLE dash_vendas ADD COLUMN IF NOT EXISTS data_emissao TIMESTAMPTZ DEFAULT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_dash_comissoes_venda
@@ -14,7 +17,6 @@ DO $$
 DECLARE
     t_id UUID;
 BEGIN
-    PERFORM set_config('statement_timeout', '0', true);
     FOR t_id IN SELECT DISTINCT tenant_id FROM dash_comissoes WHERE data_referencia >= '2024-01-01' LOOP
         WITH em AS (
             SELECT venda_id_firebird, MIN(data_referencia) AS data_emissao
@@ -33,3 +35,5 @@ BEGIN
           AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= '2024-01-01';
     END LOOP;
 END $$;
+
+COMMIT;
