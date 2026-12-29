@@ -143,14 +143,22 @@ router.get('/categorias', async (req, res, next) => {
             return res.json({ data: formatted });
         }
 
+        const deptoNum = parseInt(deptoId, 10);
+        const hasDepto = !isNaN(deptoNum) && deptoNum > 0;
+        const deptoJoin = hasDepto
+            ? `LEFT JOIN dash_produtos_depto pd ON pd.produto_id_firebird = p.id_firebird AND pd.tenant_id = p.tenant_id AND pd.depto_id = ${deptoNum}`
+            : ``;
+        const estoqueExpr = hasDepto ? `COALESCE(pd.estoque, 0)` : `p.estoque`;
+
         const { rows } = await db.query(`
             SELECT 
-                COALESCE(NULLIF(categoria, ''), 'Sem categoria') AS categoria, 
+                COALESCE(NULLIF(p.categoria, ''), 'Sem categoria') AS categoria, 
                 COUNT(*) AS qtd, 
-                SUM(preco * estoque) AS valor_estoque
-            FROM dash_produtos 
-            WHERE tenant_id = $1 AND ativo = true
-            GROUP BY COALESCE(NULLIF(categoria, ''), 'Sem categoria')
+                COALESCE(SUM(CASE WHEN ${estoqueExpr} > 0 THEN p.preco * ${estoqueExpr} ELSE 0 END), 0) AS valor_estoque
+            FROM dash_produtos p
+            ${deptoJoin}
+            WHERE p.tenant_id = $1 AND p.ativo = true
+            GROUP BY COALESCE(NULLIF(p.categoria, ''), 'Sem categoria')
             ORDER BY categoria
         `, [tenantId]);
 

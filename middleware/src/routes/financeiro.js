@@ -219,6 +219,7 @@ router.get('/caixa', async (req, res, next) => {
         `, [tenantId, start, end, ...df.params]);
 
         // Saldos do Caixa agrupados por tipo de espécie (DINHEIRO, CARTÃO DÉBITO, CARTÃO CRÉDITO, PIX, CHEQUE)
+        // Usa join 1:1 indexado por venda_id_firebird (evita produto cartesiano/timeout) e mesma regra de valor de totP/movP
         const saldosEspP = await db.query(`
             SELECT 
                 CASE 
@@ -229,10 +230,17 @@ router.get('/caixa', async (req, res, next) => {
                     WHEN UPPER(COALESCE(v.especie, f.descricao, '')) LIKE '%CHEQUE%' THEN 'CHEQUE'
                     ELSE 'DINHEIRO'
                 END AS especie_grupo,
-                COALESCE(SUM(CASE WHEN TRIM(f.tipo) = 'RECEBER' THEN COALESCE(f.valor_pago, f.valor) ELSE -COALESCE(f.valor_pago, f.valor) END), 0) AS saldo_especie
+                COALESCE(SUM(
+                    CASE
+                        WHEN TRIM(f.tipo) = 'RECEBER' THEN (CASE WHEN COALESCE(f.valor_pago, 0) = 0 THEN f.valor ELSE f.valor_pago END)
+                        WHEN TRIM(f.tipo) = 'PAGAR' THEN -(CASE WHEN COALESCE(f.valor_pago, 0) = 0 THEN f.valor ELSE f.valor_pago END)
+                        ELSE 0
+                    END
+                ), 0) AS saldo_especie
             FROM dash_financeiro f
             LEFT JOIN dash_vendas v ON v.tenant_id = f.tenant_id
-              AND (v.id_firebird = f.venda_id_firebird OR (v.cliente_id_firebird = f.cliente_id_firebird AND ABS(v.valor_total - COALESCE(v.valor_desconto, 0) - f.valor) < 0.01))
+              AND f.venda_id_firebird IS NOT NULL
+              AND v.id_firebird = f.venda_id_firebird
             WHERE f.tenant_id = $1
               AND TRIM(f.status_pagamento) = 'PAGO'
               AND COALESCE(f.data_pagamento, f.data_vencimento) >= $2 
@@ -246,7 +254,7 @@ router.get('/caixa', async (req, res, next) => {
         // Consulta de Vendas por Espécie (Vendas à Vista no Caixa e Vendas a Prazo)
         const vendasEspP = await db.query(`
             WITH raw_vendas AS (
-                SELECT v.id_firebird, v.especie, v.valor_total, v.depto_id, v.data_venda
+                SELECT v.id_firebird, v.especie, v.valor_total, v.valor_desconto, v.depto_id, v.data_venda
                 FROM dash_vendas v
                 WHERE v.tenant_id = $1
                   AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 
@@ -260,8 +268,8 @@ router.get('/caixa', async (req, res, next) => {
                     trim(split_part(s.elem, ':', 1)) as especie_nome,
                     CASE 
                         WHEN split_part(s.elem, ':', 2) ~ '^[0-9]+(\.[0-9]+)?$' 
-                        THEN split_part(s.elem, ':', 2)::numeric 
-                        ELSE v.valor_total 
+                        THEN (CASE WHEN v.valor_total < 0 THEN -1 ELSE 1 END) * split_part(s.elem, ':', 2)::numeric 
+                        ELSE (v.valor_total - COALESCE(v.valor_desconto, 0))
                     END as valor_especie
                 FROM raw_vendas v
                 CROSS JOIN LATERAL unnest(string_to_array(v.especie, '|')) AS s(elem)

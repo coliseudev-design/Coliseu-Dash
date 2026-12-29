@@ -1017,9 +1017,9 @@ router.get('/sales/abc-analysis', async (req, res, next) => {
             vendas_prod AS (
                 SELECT 
                     vi.produto_id_firebird,
-                    SUM(vi.quantidade * (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END)) as qtd_vendida,
-                    SUM((CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))) as faturamento,
-                    SUM(vi.quantidade * (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * COALESCE(p2.custo, 0)) as custo_vendido
+                    SUM(CASE WHEN vf.valor_total < 0 THEN -ABS(vi.quantidade) ELSE ABS(vi.quantidade) END) as qtd_vendida,
+                    SUM((CASE WHEN vf.valor_total < 0 THEN -ABS(vi.valor_total) ELSE ABS(vi.valor_total) END) * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) as faturamento,
+                    SUM((CASE WHEN vf.valor_total < 0 THEN -ABS(vi.quantidade) ELSE ABS(vi.quantidade) END) * COALESCE(NULLIF(vi.custo_unitario, 0), p2.custo, 0)) as custo_vendido
                 FROM dash_vendas_itens vi
                 JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
                 LEFT JOIN dash_produtos p2 ON p2.id_firebird = vi.produto_id_firebird AND p2.tenant_id = vi.tenant_id
@@ -1536,9 +1536,11 @@ router.get('/customer/analytics', async (req, res, next) => {
         const salesFilter = cfopUtil.getSalesFilterClause('v');
 
         const [{ rows: atv }, { rows: tot }, { rows: risco }] = await Promise.all([
-            // 1. Clientes ativos no período
+            // 1. Clientes ativos e faturamento no período
             db.query(`
-                SELECT COUNT(DISTINCT v.cliente_id_firebird) AS ativos
+                SELECT
+                    COUNT(DISTINCT v.cliente_id_firebird) AS ativos,
+                    COALESCE(SUM(${cfopUtil.getFaturamentoExpr('v')}), 0) AS faturamento
                 FROM dash_vendas v
                 WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3 
                   ${salesFilter}
@@ -1587,6 +1589,8 @@ router.get('/customer/analytics', async (req, res, next) => {
 
         const total_clientes = parseInt(tot[0].totais || 0);
         const clientes_ativos = parseInt(atv[0].ativos || 0);
+        const faturamento_periodo = parseFloat(atv[0].faturamento || 0);
+        const valor_medio_cliente = clientes_ativos > 0 ? Math.round((faturamento_periodo / clientes_ativos) * 100) / 100 : 0;
         const retencao_pct = total_clientes > 0 ? (clientes_ativos / total_clientes) * 100 : 0;
         const novos = parseInt(tot[0].novos || 0);
 
@@ -1599,7 +1603,7 @@ router.get('/customer/analytics', async (req, res, next) => {
                 clientes_em_queda: 0,
                 clientes_inativos: total_clientes - clientes_ativos,
                 taxa_retencao_pct: retencao_pct,
-                valor_medio_cliente: 0
+                valor_medio_cliente
             },
             top_clientes: [],
             clientes_sem_comprar: risco.map(r => ({
