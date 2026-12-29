@@ -482,25 +482,40 @@ router.get('/visao-estrategica', async (req, res, next) => {
                 ORDER BY total DESC LIMIT 1
             `, [tenantId, start, end, ...baseExtraParams]),
 
-            // Top Marca
+            // Top Marca (rateio proporcional sobre valor líquido do pedido, idêntico ao Ranking de Marcas e Rentabilidade)
             db.query(`
-                WITH vf AS (
-                    SELECT v.id_firebird, v.tenant_id, v.valor_total, v.valor_desconto
+                WITH vf AS MATERIALIZED (
+                    SELECT v.id_firebird, v.tenant_id, v.valor_total, (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq
                     FROM dash_vendas v
                     ${cidadeJoin}
                     WHERE v.tenant_id = $1
                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
                       AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
                       ${salesFilter} ${df.clause} ${vf.clause} ${cf.clause}
+                ),
+                ip AS (
+                    SELECT
+                        COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), 'SEM MARCA') AS nome,
+                        vi.marca,
+                        p.marca AS p_marca,
+                        CASE
+                            WHEN SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird) > 0 THEN
+                                vf.valor_liq * (
+                                    (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) /
+                                    SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) OVER (PARTITION BY vf.id_firebird)
+                                )
+                            ELSE
+                                (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0))
+                        END AS valor_rateado
+                    FROM dash_vendas_itens vi
+                    JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                    LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
+                    WHERE vi.tenant_id = $1
                 )
-                SELECT COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), 'S/ MARCA') AS nome, 
-                       SUM(COALESCE((CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) * (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)), 0)) AS total
-                FROM dash_vendas_itens vi
-                JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
-                LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
-                WHERE vi.tenant_id = $1
-                  AND COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), '')) IS NOT NULL
-                  ${marcaItemClause}
+                SELECT ip.nome, SUM(ip.valor_rateado) AS total
+                FROM ip
+                WHERE ip.nome <> 'SEM MARCA'
+                  ${marcaItemClause.replace(/\bvi\./g, 'ip.').replace(/\bp\.marca\b/g, 'ip.p_marca')}
                 GROUP BY 1 ORDER BY total DESC LIMIT 1
             `, [tenantId, start, end, ...allExtraParams]),
 

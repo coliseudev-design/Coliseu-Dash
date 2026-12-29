@@ -194,6 +194,18 @@ async function checkConnection() {
             logger.warn('[DB] Aviso ao aplicar migration 013_normalize_positive_returns', { erro: mig013Err.message });
         }
 
+        // Migration 014: Amplia escala decimal (metadata-only -> NUMERIC) para preservar 4 casas decimais em m³/kg e custos unitários
+        try {
+            const mig014Path = path.join(__dirname, 'migrations', '014_increase_decimal_precision.sql');
+            if (fs.existsSync(mig014Path)) {
+                const mig014Sql = fs.readFileSync(mig014Path, 'utf8');
+                await pool.query(mig014Sql);
+                logger.info('[DB] Migration 014_increase_decimal_precision verificada/aplicada com sucesso.');
+            }
+        } catch (mig014Err) {
+            logger.warn('[DB] Aviso ao aplicar migration 014_increase_decimal_precision', { erro: mig014Err.message });
+        }
+
         bootstrapDone = true;
         logger.info('[DB] Bootstrap de colunas verificado com sucesso.');
     } catch (migErr) {

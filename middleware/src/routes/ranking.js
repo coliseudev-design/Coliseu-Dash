@@ -564,12 +564,12 @@ router.get('/marcas', async (req, res, next) => {
                 ),
                 ip AS (
                     SELECT
-                        COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), '')) AS marca_nome,
+                        COALESCE(NULLIF(TRIM(vi.marca), ''), NULLIF(TRIM(p.marca), ''), 'SEM MARCA') AS marca_nome,
                         vi.categoria,
                         vi.marca,
                         p.categoria AS p_categoria,
                         p.marca AS p_marca,
-                        vi.quantidade * (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) AS qtd,
+                        (CASE WHEN vf.valor_total < 0 THEN -ABS(vi.quantidade) ELSE ABS(vi.quantidade) END) AS qtd,
                         ${ITEM_NET_PRORATED_EXPR} AS valor_rateado
                     FROM dash_vendas_itens vi
                     JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
@@ -581,7 +581,7 @@ router.get('/marcas', async (req, res, next) => {
                     SUM(ip.valor_rateado) AS total,
                     SUM(ip.qtd) AS qtd_itens
                 FROM ip
-                WHERE ip.marca_nome IS NOT NULL
+                WHERE 1=1
                   ${gf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.categoria\b/g, 'ip.p_categoria')}
                   ${mf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.marca\b/g, 'ip.p_marca')}
                 GROUP BY 1
@@ -608,7 +608,7 @@ router.get('/marcas', async (req, res, next) => {
             return {
                 nome: r.marca,
                 total: Math.round(totalLiq * 100) / 100,
-                qtd_itens: parseInt(r.qtd_itens || 0, 10)
+                qtd_itens: Math.round(parseFloat(r.qtd_itens || 0) * 10000) / 10000
             };
         }).sort((a, b) => b.total - a.total).slice(0, limit);
 
@@ -864,7 +864,7 @@ router.get('/categorias', async (req, res, next) => {
                 ),
                 ip AS (
                     SELECT
-                        COALESCE(NULLIF(TRIM(vi.categoria), ''), NULLIF(TRIM(p.categoria), '')) AS cat_nome,
+                        COALESCE(NULLIF(TRIM(vi.categoria), ''), NULLIF(TRIM(p.categoria), ''), 'SEM CATEGORIA') AS cat_nome,
                         vi.categoria,
                         vi.marca,
                         p.categoria AS p_categoria,
@@ -879,7 +879,7 @@ router.get('/categorias', async (req, res, next) => {
                     ip.cat_nome AS categoria,
                     SUM(ip.valor_rateado) AS total
                 FROM ip
-                WHERE ip.cat_nome IS NOT NULL
+                WHERE 1=1
                   ${gf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.categoria\b/g, 'ip.p_categoria')}
                   ${mf.clause.replace(/\bvi\./g, 'ip.').replace(/\bp\.marca\b/g, 'ip.p_marca')}
                 GROUP BY 1
