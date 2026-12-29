@@ -872,19 +872,66 @@ router.get('/sales/sellers', async (req, res, next) => {
 
         const [{ rows }, { rows: devRows }] = await Promise.all([
             db.query(`
+                WITH vf AS MATERIALIZED (
+                    SELECT
+                        v.id_firebird,
+                        v.tenant_id,
+                        v.vendedor_id_firebird,
+                        ${cfopUtil.getFaturamentoExpr('v')} AS valor_liq,
+                        v.valor_total,
+                        v.valor_custo,
+                        COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) AS data_efetiva
+                    FROM dash_vendas v
+                    WHERE v.tenant_id = $1
+                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2
+                      AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
+                      ${salesFilter}
+                      ${df.clause}
+                      ${vf.clause}
+                ),
+                ic AS MATERIALIZED (
+                    SELECT
+                        vi.venda_id_firebird,
+                        SUM(
+                            CASE
+                                WHEN COALESCE(vi.custo_unitario, 0) > 0 THEN vi.custo_unitario * vi.quantidade
+                                WHEN COALESCE(p.custo, 0) > 0 THEN p.custo * vi.quantidade
+                                ELSE (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) * 0.70
+                            END
+                        ) AS custo_itens
+                    FROM dash_vendas_itens vi
+                    JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id
+                    LEFT JOIN dash_produtos p ON p.id_firebird = vi.produto_id_firebird AND p.tenant_id = vi.tenant_id
+                    WHERE vi.tenant_id = $1
+                    GROUP BY vi.venda_id_firebird
+                ),
+                vc AS (
+                    SELECT
+                        vf.id_firebird,
+                        vf.vendedor_id_firebird,
+                        vf.valor_liq,
+                        vf.data_efetiva,
+                        (CASE WHEN vf.valor_total < 0 THEN -1 ELSE 1 END) *
+                        COALESCE(
+                            ic.custo_itens,
+                            CASE
+                                WHEN ABS(COALESCE(vf.valor_custo, 0)) > 0 AND ABS(vf.valor_custo) <= ABS(vf.valor_liq) * 1.5 THEN ABS(vf.valor_custo)
+                                ELSE ABS(vf.valor_liq) * 0.70
+                            END
+                        ) AS custo_real
+                    FROM vf
+                    LEFT JOIN ic ON ic.venda_id_firebird = vf.id_firebird
+                )
                 SELECT 
                     vend.id_firebird as vendedor_id_firebird,
                     vend.nome as nome_vendedor, 
-                    SUM(v.valor_total - COALESCE(v.valor_desconto, 0)) as faturamento, 
-                    COUNT(DISTINCT v.id_firebird) as pedidos,
-                    COALESCE(SUM(v.valor_total - COALESCE(v.valor_desconto, 0) - v.valor_custo), 0) as lucro,
-                    MAX(COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda)) as ultima_venda
-                FROM dash_vendas v
-                JOIN dash_vendedores vend ON vend.id_firebird = v.vendedor_id_firebird AND vend.tenant_id = v.tenant_id
-                WHERE v.tenant_id = $1 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) >= $2 AND COALESCE(v.data_hora_proc, v.data_vencimento, v.data_venda) <= $3
-                  ${salesFilter}
-                  ${df.clause}
-                  ${vf.clause}
+                    SUM(vc.valor_liq) as faturamento, 
+                    COUNT(DISTINCT vc.id_firebird) as pedidos,
+                    COALESCE(SUM(vc.valor_liq - vc.custo_real), 0) as lucro,
+                    MAX(vc.data_efetiva) as ultima_venda
+                FROM vc
+                JOIN dash_vendedores vend ON vend.id_firebird = vc.vendedor_id_firebird AND vend.tenant_id = $1
+                WHERE 1=1
                   ${getActiveSellerClause('vend')}
                 GROUP BY vend.id_firebird, vend.nome
                 ORDER BY faturamento DESC
@@ -2348,7 +2395,7 @@ router.get('/comparative/summary', async (req, res, next) => {
                     v.tenant_id,
                     v.vendedor_id_firebird,
                     v.cliente_id_firebird,
-                    (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq,
+                    ${cfopUtil.getFaturamentoExpr('v')} AS valor_liq,
                     v.valor_total,
                     v.valor_custo
                 FROM dash_vendas v
@@ -2387,7 +2434,7 @@ router.get('/comparative/summary', async (req, res, next) => {
                     COALESCE(
                         ic.custo_itens,
                         CASE 
-                            WHEN COALESCE(vf.valor_custo, 0) > 0 AND vf.valor_custo <= ABS(vf.valor_liq) * 1.5 THEN vf.valor_custo
+                            WHEN ABS(COALESCE(vf.valor_custo, 0)) > 0 AND ABS(vf.valor_custo) <= ABS(vf.valor_liq) * 1.5 THEN ABS(vf.valor_custo)
                             ELSE ABS(vf.valor_liq) * 0.70
                         END
                     ) AS custo_real
@@ -2432,7 +2479,7 @@ router.get('/comparative/summary', async (req, res, next) => {
         // Query 2: Marcas + Grupos com rateio proporcional de desconto do cabeçalho
         const itemsGroupQuery = `
             WITH vf AS MATERIALIZED (
-                SELECT v.id_firebird, v.tenant_id, v.valor_total, (v.valor_total - COALESCE(v.valor_desconto, 0)) AS valor_liq
+                SELECT v.id_firebird, v.tenant_id, v.valor_total, ${cfopUtil.getFaturamentoExpr('v')} AS valor_liq
                 FROM dash_vendas v
                 ${cidadeJoin}
                 WHERE v.tenant_id = $1 
@@ -2460,7 +2507,7 @@ router.get('/comparative/summary', async (req, res, next) => {
                     CASE 
                         WHEN COALESCE(vi.custo_unitario, 0) > 0 THEN vi.custo_unitario * vi.quantidade
                         WHEN COALESCE(p.custo, 0) > 0 THEN p.custo * vi.quantidade
-                        ELSE vi.valor_total * 0.70
+                        ELSE (vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) * 0.70
                     END AS custo_item
                 FROM dash_vendas_itens vi
                 JOIN vf ON vf.id_firebird = vi.venda_id_firebird AND vf.tenant_id = vi.tenant_id

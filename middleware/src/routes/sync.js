@@ -22,6 +22,139 @@ const fiscalSyncRunning = new Set();
 const pendingFiscalChavesByTenant = new Map();
 const FISCAL_SYNC_DEBOUNCE_MS = 30 * 1000;
 
+const orphanItemsTimers = new Map();
+const orphanItemsRunning = new Set();
+const pendingItemCleanupVendasByTenant = new Map();
+const ORPHAN_ITEMS_DEBOUNCE_MS = 45 * 1000;
+const ORPHAN_ITEMS_BATCH_SIZE = 500;
+
+/**
+ * Remove itens fantasma em dash_vendas_itens (itens excluidos ou substituidos
+ * durante edicao de orcamentos/pedidos no ERP antes ou durante o faturamento).
+ * Guarda matematica: so remove itens de onda anterior (>10min) quando o cabecalho
+ * dash_vendas foi sincronizado na mesma onda (<=15min) e os itens frescos reconciliam
+ * estritamente melhor com ABS(valor_total - valor_desconto) do que a soma contaminada.
+ */
+function scheduleOrphanItemsCleanup(tenantId, vendaIds) {
+    if (!tenantId) return;
+    let set = pendingItemCleanupVendasByTenant.get(tenantId);
+    if (!set) {
+        set = new Set();
+        pendingItemCleanupVendasByTenant.set(tenantId, set);
+    }
+    for (const id of (vendaIds || [])) {
+        const parsed = parseInt(id, 10);
+        if (Number.isFinite(parsed) && parsed > 0) {
+            set.add(parsed);
+        }
+    }
+
+    if (orphanItemsTimers.has(tenantId)) {
+        clearTimeout(orphanItemsTimers.get(tenantId));
+    }
+
+    const timer = setTimeout(async () => {
+        orphanItemsTimers.delete(tenantId);
+        if (orphanItemsRunning.has(tenantId)) {
+            scheduleOrphanItemsCleanup(tenantId, []);
+            return;
+        }
+
+        const currentSet = pendingItemCleanupVendasByTenant.get(tenantId);
+        pendingItemCleanupVendasByTenant.delete(tenantId);
+        const allIds = currentSet ? Array.from(currentSet) : [];
+        if (allIds.length === 0) return;
+
+        orphanItemsRunning.add(tenantId);
+        let totalDeleted = 0;
+        try {
+            for (let i = 0; i < allIds.length; i += ORPHAN_ITEMS_BATCH_SIZE) {
+                const chunkIds = allIds.slice(i, i + ORPHAN_ITEMS_BATCH_SIZE);
+                const { rowCount } = await db.query(`
+                    WITH target_orders AS (
+                        SELECT
+                            v.id_firebird,
+                            ABS(v.valor_total - COALESCE(v.valor_desconto, 0)) AS header_abs,
+                            v.sincronizado_em AS v_sync
+                        FROM dash_vendas v
+                        WHERE v.tenant_id = $1
+                          AND v.id_firebird = ANY($2::int[])
+                          AND COALESCE(v.processo, 1) != 9
+                          AND ABS(v.valor_total - COALESCE(v.valor_desconto, 0)) > 0
+                    ),
+                    item_waves AS (
+                        SELECT
+                            vi.venda_id_firebird,
+                            MAX(vi.sincronizado_em) AS max_sync,
+                            MIN(vi.sincronizado_em) AS min_sync
+                        FROM dash_vendas_itens vi
+                        JOIN target_orders t ON t.id_firebird = vi.venda_id_firebird
+                        WHERE vi.tenant_id = $1
+                        GROUP BY vi.venda_id_firebird
+                        HAVING MAX(vi.sincronizado_em) - MIN(vi.sincronizado_em) > INTERVAL '10 minutes'
+                    ),
+                    order_eval AS (
+                        SELECT
+                            iw.venda_id_firebird,
+                            iw.max_sync,
+                            t.header_abs,
+                            t.v_sync,
+                            SUM(vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)) AS all_net,
+                            SUM(
+                                CASE
+                                    WHEN vi.sincronizado_em >= iw.max_sync - INTERVAL '10 minutes'
+                                    THEN vi.valor_total * (1 - COALESCE(vi.desconto_item, 0) / 100.0)
+                                    ELSE 0
+                                END
+                            ) AS fresh_net
+                        FROM dash_vendas_itens vi
+                        JOIN item_waves iw ON iw.venda_id_firebird = vi.venda_id_firebird
+                        JOIN target_orders t ON t.id_firebird = vi.venda_id_firebird
+                        WHERE vi.tenant_id = $1
+                        GROUP BY iw.venda_id_firebird, iw.max_sync, t.header_abs, t.v_sync
+                    ),
+                    confirmed_ghost_orders AS (
+                        SELECT venda_id_firebird, max_sync
+                        FROM order_eval
+                        WHERE ABS(EXTRACT(EPOCH FROM (v_sync - max_sync))) <= 900
+                          AND fresh_net > 0
+                          AND all_net > header_abs + 0.05
+                          AND ABS(fresh_net - header_abs) + 0.05 < ABS(all_net - header_abs)
+                    )
+                    DELETE FROM dash_vendas_itens vi
+                    USING confirmed_ghost_orders g
+                    WHERE vi.tenant_id = $1
+                      AND vi.venda_id_firebird = g.venda_id_firebird
+                      AND vi.sincronizado_em < g.max_sync - INTERVAL '10 minutes'
+                `, [tenantId, chunkIds]);
+                totalDeleted += rowCount || 0;
+            }
+
+            if (totalDeleted > 0) {
+                logger.info('[Sync] Itens fantasma removidos automaticamente de dash_vendas_itens', {
+                    tenantId,
+                    deletedRows: totalDeleted,
+                    checkedOrders: allIds.length
+                });
+                invalidateTenant(tenantId);
+            }
+        } catch (err) {
+            logger.warn('[Sync] Aviso na limpeza debounced de itens fantasma de dash_vendas_itens:', {
+                error: err.message,
+                tenantId,
+                checkedOrders: allIds.length
+            });
+        } finally {
+            orphanItemsRunning.delete(tenantId);
+            if (pendingItemCleanupVendasByTenant.has(tenantId) && pendingItemCleanupVendasByTenant.get(tenantId).size > 0) {
+                scheduleOrphanItemsCleanup(tenantId, []);
+            }
+        }
+    }, ORPHAN_ITEMS_DEBOUNCE_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+    orphanItemsTimers.set(tenantId, timer);
+}
+
 function scheduleOrphanCleanup(tenantId) {
     if (!tenantId) return;
     if (orphanCleanupTimers.has(tenantId)) {
@@ -678,6 +811,18 @@ router.post('/:tabela', async (req, res) => {
         // Limpeza automática de registros órfãos (debounced + serializada por tenant)
         if (tabela === 'dash_vendas' && rows.some(r => r && (r.natureza_operacao || r.NATUREZA_OPERACAO || r.natureza_descricao || r.NATUREZA_DESCRICAO))) {
             scheduleOrphanCleanup(tenantId);
+        }
+
+        // Limpeza automática de itens fantasma (removidos/substituídos no ERP após edição de pedido)
+        if (tabela === 'dash_vendas_itens' && uniqueItems.length > 0) {
+            const touchedVendaIds = Array.from(new Set(
+                uniqueItems
+                    .map(item => parseInt(item.row['venda_id_firebird'], 10))
+                    .filter(n => Number.isFinite(n) && n > 0)
+            ));
+            if (touchedVendaIds.length > 0) {
+                scheduleOrphanItemsCleanup(tenantId, touchedVendaIds);
+            }
         }
 
         // Quando recebe lote de dash_cargas, agenda consolidação debounced do espelho fiscal (processo = 9)
