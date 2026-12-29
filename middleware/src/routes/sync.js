@@ -296,17 +296,17 @@ const COL_NUMERIC_LIMITS = {
     percentual: { max: 999.99, scale: 2 },
     // DECIMAL(10,2) -> max 99_999_999.99
     desconto_item: { max: 99999999.99, scale: 2 },
-    // NUMERIC (4 casas decimais para preservar m³, kg, L e custos/preços unitários sem erro de arredondamento)
-    quantidade: { max: 999999999999.9999, scale: 4 },
-    estoque: { max: 999999999999.9999, scale: 4 },
-    estoque_minimo: { max: 999999999999.9999, scale: 4 },
-    peso_bruto: { max: 999999999999.9999, scale: 4 },
-    peso_liquido: { max: 999999999999.9999, scale: 4 },
-    volume_m3: { max: 999999999999.9999, scale: 4 },
-    preco: { max: 9999999999999.9999, scale: 4 },
-    custo: { max: 9999999999999.9999, scale: 4 },
-    preco_unitario: { max: 9999999999999.9999, scale: 4 },
-    custo_unitario: { max: 9999999999999.9999, scale: 4 },
+    // NUMERIC (6 casas decimais para preservar cubagem m³ de madeiras, kg, L e custos/preços unitários sem erro de arredondamento)
+    quantidade: { max: 999999999999.999999, scale: 6 },
+    estoque: { max: 999999999999.999999, scale: 6 },
+    estoque_minimo: { max: 999999999999.999999, scale: 6 },
+    peso_bruto: { max: 999999999999.999999, scale: 6 },
+    peso_liquido: { max: 999999999999.999999, scale: 6 },
+    volume_m3: { max: 999999999999.999999, scale: 6 },
+    preco: { max: 9999999999999.999999, scale: 6 },
+    custo: { max: 9999999999999.999999, scale: 6 },
+    preco_unitario: { max: 9999999999999.999999, scale: 6 },
+    custo_unitario: { max: 9999999999999.999999, scale: 6 },
     valor_total: { max: 9999999999999.99, scale: 2 },
     valor_custo: { max: 9999999999999.99, scale: 2 },
     valor_desconto: { max: 9999999999999.99, scale: 2 },
@@ -337,22 +337,22 @@ function sanitizeNumericCol(col, val, tabela, rowId, tenantId) {
         return 0;
     }
 
-    const factor = Math.pow(10, spec.scale);
-    let rounded = Math.round(num * factor) / factor;
-    if (Math.abs(rounded) > spec.max) {
+    if (Math.abs(num) > spec.max) {
         logger.warn('[Sync] Valor numérico excedeu precisão DECIMAL; ajustado para evitar overflow', {
             tabela,
             col,
             rowId,
             tenantId,
-            raw: rounded,
+            raw: num,
             limit: spec.max
         });
         // Valores absurdamente fora da escala (ex: lixo binário / divisão por zero no Firebird)
         // são zerados para não distorcer somatórios de BI nem rejeitar o lote.
         return 0;
     }
-    return rounded;
+
+    const rounded = Number(num.toFixed(spec.scale));
+    return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 /**
