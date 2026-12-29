@@ -402,6 +402,13 @@ router.post('/:tabela', async (req, res) => {
     const body = req.body || [];
     // Assume que rows pode vir direto no body (array) ou dentro de { rows: [] } para manter retrocompatibilidade
     const rows = Array.isArray(body) ? body : (Array.isArray(body.rows) ? body.rows : []);
+    const replaceParentIds = (tabela === 'dash_vendas_itens' && body && !Array.isArray(body) && Array.isArray(body.replace_parent_ids))
+        ? Array.from(new Set(
+            body.replace_parent_ids
+                .map(id => parseInt(id, 10))
+                .filter(n => Number.isFinite(n) && n > 0)
+        ))
+        : [];
 
     if (!TABELAS_MAP[tabela]) {
         return res.status(400).json({ error: `Tabela inválida ou não suportada: ${tabela}` });
@@ -626,6 +633,7 @@ router.post('/:tabela', async (req, res) => {
 
         // 2. Pré-validação em lote de cabeçalhos para dash_vendas_itens (1 SELECT em vez de 500 N+1 SELECTs)
         let rowsToPersist = preparedRows;
+        let validParentSet = new Set();
         if (tabela === 'dash_vendas_itens' && preparedRows.length > 0) {
             const parentIds = Array.from(new Set(
                 preparedRows
@@ -637,7 +645,7 @@ router.post('/:tabela', async (req, res) => {
                     `SELECT id_firebird FROM dash_vendas WHERE tenant_id = $1 AND id_firebird = ANY($2::int[])`,
                     [tenantId, parentIds]
                 );
-                const validParentSet = new Set(validRes.rows.map(r => Number(r.id_firebird)));
+                validParentSet = new Set(validRes.rows.map(r => Number(r.id_firebird)));
                 rowsToPersist = preparedRows.filter(p => validParentSet.has(parseInt(p.row['venda_id_firebird'], 10)));
             } else {
                 rowsToPersist = [];
@@ -786,6 +794,53 @@ router.post('/:tabela', async (req, res) => {
             }
         }
 
+        // 5. Substituição atômica de itens por pedido (Workers v2.5.232+ agrupam todos os itens sobreviventes
+        //    de cada pedido alterado no mesmo lote e enviam replace_parent_ids).
+        const replacedParentSet = new Set();
+        if (tabela === 'dash_vendas_itens' && replaceParentIds.length > 0 && errors.length === 0 && uniqueItems.length > 0) {
+            const itemsByParent = new Map();
+            for (const item of uniqueItems) {
+                const pid = parseInt(item.row['venda_id_firebird'], 10);
+                const rawIdStr = String(item.row['id_firebird'] ?? '').trim();
+                if (!Number.isFinite(pid) || pid <= 0 || !/^-?\d+$/.test(rawIdStr)) continue;
+                let list = itemsByParent.get(pid);
+                if (!list) {
+                    list = [];
+                    itemsByParent.set(pid, list);
+                }
+                list.push(rawIdStr);
+            }
+
+            const safeReplaceParents = [];
+            const survivingItemIds = [];
+            for (const pid of replaceParentIds) {
+                if (validParentSet.has(pid) && itemsByParent.has(pid)) {
+                    safeReplaceParents.push(pid);
+                    replacedParentSet.add(pid);
+                    for (const iid of itemsByParent.get(pid)) {
+                        survivingItemIds.push(iid);
+                    }
+                }
+            }
+
+            if (safeReplaceParents.length > 0 && survivingItemIds.length > 0) {
+                const delRes = await client.query(`
+                    DELETE FROM dash_vendas_itens
+                    WHERE tenant_id = $1
+                      AND venda_id_firebird = ANY($2::int[])
+                      AND NOT (id_firebird = ANY($3::bigint[]))
+                `, [tenantId, safeReplaceParents, survivingItemIds]);
+
+                if ((delRes.rowCount || 0) > 0) {
+                    logger.info('[Sync] Substituição atômica removeu itens excluídos/substituídos de dash_vendas_itens', {
+                        tenantId,
+                        replacedOrders: safeReplaceParents.length,
+                        deletedRows: delRes.rowCount
+                    });
+                }
+            }
+        }
+
         // Registrar no metadata_sync
         await client.query(`
             INSERT INTO dash_sync_metadata (tenant_id, tabela, ultima_sincronizacao, registros_sincronizados, status, erro_mensagem)
@@ -813,12 +868,12 @@ router.post('/:tabela', async (req, res) => {
             scheduleOrphanCleanup(tenantId);
         }
 
-        // Limpeza automática de itens fantasma (removidos/substituídos no ERP após edição de pedido)
+        // Limpeza automática de itens fantasma (fallback para Workers legados sem replace_parent_ids)
         if (tabela === 'dash_vendas_itens' && uniqueItems.length > 0) {
             const touchedVendaIds = Array.from(new Set(
                 uniqueItems
                     .map(item => parseInt(item.row['venda_id_firebird'], 10))
-                    .filter(n => Number.isFinite(n) && n > 0)
+                    .filter(n => Number.isFinite(n) && n > 0 && !replacedParentSet.has(n))
             ));
             if (touchedVendaIds.length > 0) {
                 scheduleOrphanItemsCleanup(tenantId, touchedVendaIds);
